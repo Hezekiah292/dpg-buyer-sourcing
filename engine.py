@@ -442,8 +442,9 @@ def request_state(state, rk):
 
 
 def load_prior_run(state):
-    """A rerun with the same --run-id goes on where the run stopped. Spent is seeded from this run's
-    ledger.csv, so the cap covers the whole run. Keys are stable, so per request we go on from the highest
+    """A rerun with the same --run-id goes on where the run stopped. Spent is seeded from the outcome lines
+    of this run's replies.jsonl (written before a reply is processed, so a crash loses nothing) plus the
+    stuck holds in ledger.csv, so the cap covers the whole run. Keys are stable, so per request we go on from the highest
     attempt in requests.jsonl:
       same attempt  the call never ended (crash, stuck) or a gateway refused it: Monid returns the stored run
       next attempt  the stored reply is an uncharged rate limit / wallet refusal / failed run
@@ -457,8 +458,12 @@ def load_prior_run(state):
     for row in read_lines(os.path.join(state["run_dir"], "replies.jsonl")):
         rk = row.get("request_key")
         if row.get("kind") == "outcome" and rk in state["requests"]:
-            if row.get("outcome") not in ("rate_limited", "wallet"):
+            if row.get("outcome") not in ("rate_limited", "wallet", "in_use"):
                 state["requests"][rk]["tries"] += 1
+            cost, key = row.get("cost_micro") or 0, row.get("idempotency_key")
+            if cost > 0 and key not in state["booked"]:    # crash-safe: the outcome line is on disk before the
+                state["spent"] += cost                     # ledger row; each charged key is counted once
+                state["booked"].add(key)
             last[(rk, key_attempt(row.get("idempotency_key")))] = row
     for rk, req in state["requests"].items():
         end = last.get((rk, req["attempt"]), {})
@@ -471,11 +476,9 @@ def load_prior_run(state):
     ledger = os.path.join(state["run_dir"], "ledger.csv")
     if os.path.isfile(ledger):
         with open(ledger, newline="", encoding="utf-8") as f:
-            for r in csv.DictReader(f):
-                cost = to_micro(float(r.get("cost_usd") or 0))
-                state["spent"] += cost
-                if cost > 0 and r.get("idempotency_key"):
-                    state["booked"].add(r["idempotency_key"])   # a replay of this key is not booked again
+            for r in csv.DictReader(f):                # plus the holds booked for stuck calls (no reply, no receipt)
+                if r.get("outcome") in ("stuck", "stuck_settled"):
+                    state["spent"] += to_micro(float(r.get("cost_usd") or 0))
 
 
 def read_lines(path):
@@ -592,8 +595,7 @@ def run_call(state, call):
         res["error"] = res["error"] or "classify: %r" % (e,)
     res["cost"], res["cost_source"] = 0, ""
     if res["outcome"] != "stuck":                      # stuck = no reply, so no receipt to read
-        if res["outcome"] != "rate_limited":           # a rate-limited reply is refused work: no GET for it
-            fetch_receipt(state, call, res)
+        fetch_receipt(state, call, res)                # only for a reply with a runId (never a gateway 429)
         res["cost"], res["cost_source"] = reply_cost(res, call["hold"], res["outcome"])
     append_line(state, "replies", {
         "ts": now_iso(), "run_id": state["run_id"], "kind": "outcome", "batch": call["batch"],
@@ -602,7 +604,7 @@ def run_call(state, call):
         "idempotency_key": call["idempotency_key"], "request_key": call["request_key"], "input": call["input"],
         "http_status": res["http_status"], "monid_run_id": res["monid_run_id"], "reply_line": res["line"],
         "retry_after": res["retry_after"], "error": res["error"], "outcome": res["outcome"],
-        "charged": res["cost"] > 0})
+        "charged": res["cost"] > 0, "cost_micro": res["cost"], "cost_source": res["cost_source"]})
     return res
 
 
@@ -664,7 +666,7 @@ def classify(res):
     if is_rate_limited(res):
         return "rate_limited", find_retry_after(res)   # always before the ok branch: never data, never cached
     if s == 409:
-        return "stuck", None                        # IDEMPOTENCY_KEY_IN_USE: repeat with the same key
+        return "in_use", None                       # IDEMPOTENCY_KEY_IN_USE: repeat with the same key
     if 400 <= ps < 500:
         return "cant", None                         # provider 4xx other than 429
     if ps >= 500 or s == 408 or run_status in ("FAILED", "TIMED_OUT"):
@@ -1629,6 +1631,8 @@ def next_action(req, outcome, charged):
         return "rate_limit"
     if outcome == "wallet":
         return "wallet"
+    if outcome == "in_use":
+        return "retry_same_key"                        # 409 IDEMPOTENCY_KEY_IN_USE is not a try: same key, 60 s later
     if outcome == "cant" or req["tries"] >= CFG["max_tries"]:
         return "next_tool"
     return "retry_same_key" if outcome == "stuck" else "retry_new_key"
@@ -1646,15 +1650,16 @@ def pause_tool(state, call, retry_after):
 
 def send_again(state, call, res):
     """After an uncharged rate limit or wallet refusal. A refusal with no runId (gateway 429, 402) stored
-    nothing under the key: send the SAME key again, and keep a stuck try's hold reserved (if that try did
-    run, Monid returns it). A refusal inside a run body is stored under the key: only a NEW key gets past it."""
+    nothing under the key: send the SAME key again. A refusal inside a run body is stored under the key:
+    only a NEW key gets past it, at most 5 times per request; then the request is over (next tool)."""
     req = call["req"]
     if isinstance(res["body"], dict) and res["body"].get("runId"):
         req["attempt"] += 1
         req["run_id"] = None
-    else:
-        req["carry"] = call["carry"]
-        state["carried"] += call["carry"]
+        req["resends"] = req.get("resends", 0) + 1
+        if req["resends"] > CFG["max_rate_limit_resends"]:
+            req["final"] = True
+            advance(state, call["job"])
 
 
 def process_result(state, call, res, counts):
@@ -1663,9 +1668,9 @@ def process_result(state, call, res, counts):
     now = state["clock"]()
     ref = "%s/replies.jsonl:%s" % (state["run_id"], res["line"])
     counts[outcome] = counts.get(outcome, 0) + 1
-    if outcome not in ("rate_limited", "wallet"):
+    if outcome not in ("rate_limited", "wallet", "in_use"):
         req["tries"] += 1
-    if outcome == "stuck":                             # no reply, so no receipt
+    if outcome in ("stuck", "in_use"):                 # no reply, so no receipt
         action = next_action(req, outcome, False)
         cost, source = (0, "hold_carried") if action == "retry_same_key" else (hold, "hold")
     else:
@@ -1675,6 +1680,9 @@ def process_result(state, call, res, counts):
         cost, source = 0, "replay"                     # Monid replayed a stored reply: its cost is already booked
     elif cost > 0:
         state["booked"].add(key)
+    if call["carry"] and outcome != "stuck" and not (isinstance(res["body"], dict) and res["body"].get("runId")):
+        req["carry"] += call["carry"]                  # a reply with no runId says nothing about a stuck try's run:
+        state["carried"] += call["carry"]              # its hold stays reserved (settled when the request ends)
     state["spent"] += cost
     state["ledger"].writerow([now_iso(), state["run_id"], call["batch"], call["task_id"], call["tool"],
                               call["provider"], call["endpoint"], key,
@@ -1694,9 +1702,10 @@ def process_result(state, call, res, counts):
     elif action == "retry_same_key":                   # same run, same key: keep the hold until it is final
         req["run_id"] = res["monid_run_id"]
         req["not_before"] = now + CFG["retry_wait_s"]
+        state["carried"] += hold - req["carry"]
         req["carry"] = hold
-        state["carried"] += hold
     elif action == "retry_new_key":
+        settle_carry(state, job)                       # the old key is never sent again: book its reserved hold
         req["attempt"] += 1
         req["run_id"] = None
         req["not_before"] = now + CFG["retry_wait_s"]

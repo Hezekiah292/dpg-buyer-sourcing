@@ -349,12 +349,13 @@ or `/company/`.
    a key named `retryAfter` / `retryAfterSeconds` / `retry_after` anywhere in the output;
    `output.status` or the error text matching
    `(?i)rate.?limit|too many requests|quota exceeded|throttl`. Such a reply is never data, never
-   cached, never booked at the hold, and no receipt GET is made for it. It pauses that tool
+   cached and never booked at the hold; if it has a `runId` but no receipt, the one free receipt
+   GET of rule 5 is made (a gateway 429 has no `runId`, so no GET). It pauses that tool
    (provider+endpoint) for `retry_after + 60` s; with no number given, 60 + 60 s.
    If it was charged (it carries a receipt > 0) it is final (rule 7): the task moves to the next
    tool. If it was not charged it does not count as a try: the task stays on that tool and runs
    after the break. A rate limit inside a run body (it has a `runId`, so Monid stored it under the
-   key) is sent again with a NEW idempotency key. A gateway 429 (Error body, no `runId`, nothing
+   key) is sent again with a NEW idempotency key, at most 5 times per request, then the next tool. A gateway 429 (Error body, no `runId`, nothing
    stored) is sent again with the SAME key and the same attempt; if that key belonged to a stuck
    try, its hold stays reserved until the key returns a final reply.
    If `retry_after > 300` s: the tool is paused until a decision,
@@ -379,7 +380,10 @@ or `/company/`.
      next tool.
    - 5xx, `FAILED`, `TIMED_OUT`/408: if the reply was not charged, one more try on the same tool
      after 60 s with a NEW idempotency key, then the next tool (rule 7). A network error is
-     "no reply": one more try with the SAME key (rule 7).
+     "no reply": one more try with the SAME key (rule 7). A 409 `IDEMPOTENCY_KEY_IN_USE` is not a
+     try: the same key is sent again 60 s later. A reply with no `runId` (any gateway Error) cannot
+     settle a stuck try's reserved hold: the hold stays reserved and is booked as spent
+     (`stuck_settled`) when the request ends.
    - A chain that runs out of tools ends that step as `failed` for that item. The
      item still goes on where it can (step 1 fail leads to step 2 by domain;
      step 3 fail leads to the DM row with no warm paths).
@@ -398,7 +402,9 @@ or `/company/`.
     after an uncharged failure (rule 7) and after an uncharged rate limit or BLOCKED reply that
     came inside a run body (rules 8, 9). A stuck call and a gateway refusal keep their key.
     A rerun with the same `--run-id` (after a crash or a stop) goes on where the run stopped:
-    `spent` is seeded from this run's `ledger.csv` (the cap covers the whole run, not the process),
+    `spent` is seeded from the outcome lines of this run's `replies.jsonl` (they carry `cost_micro`
+    and `cost_source` and are on disk before a reply is processed; each charged key counts once)
+    plus the stuck holds booked in `ledger.csv` (the cap covers the whole run, not the process),
     ok replies come from the raw cache with no call, and for every other request the engine reads
     this run's `requests.jsonl` and `replies.jsonl` and goes on from the highest attempt already
     used: the SAME attempt if that call never ended (Monid returns the stored run, no second

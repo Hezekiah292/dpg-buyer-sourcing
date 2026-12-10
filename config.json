@@ -4,6 +4,7 @@
 
   "poll_interval_s": 10,
   "max_tries": 2,
+  "max_rate_limit_resends": 5,
   "retry_wait_s": 60,
   "rate_limit_extra_s": 60,
   "rate_limit_default_s": 60,

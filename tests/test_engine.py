@@ -2449,9 +2449,9 @@ class Round3Tests(EngineCase):
         self.assertEqual(state["spent"], 1000)
         self.assertEqual(state["companies"][0]["step1"], "failed")
         self.assertEqual(state["paused_until"]["mrscraper__serp-google"], t0 + 70)   # the tool still rests
-        self.assertEqual(self.fake.gets, [])                         # 12: no receipt GET for a rate-limited reply
+        self.assertEqual(self.fake.gets, [])                         # the receipt is in the reply: no GET
 
-    def test_no_receipt_get_for_an_uncharged_rate_limited_run(self):
+    def test_one_receipt_get_for_a_rate_limited_run_without_a_receipt(self):
         n = {"calls": 0}
 
         def serp(payload, key):
@@ -2464,7 +2464,7 @@ class Round3Tests(EngineCase):
 
         self.serp_only(serp)
         state = self.run_engine([ROW_A], cap=5.0)
-        self.assertEqual(self.fake.gets, [])
+        self.assertEqual(len(self.fake.gets), 1)                     # it has a runId: one free GET, no receipt there
         self.assertEqual(self.fake.keys_for("mrscraper", SERP), [K("c0001.1c"), K("c0001.1c", 2)])   # stored: new key
         self.assertEqual(state["spent"], 1000)
 
@@ -2746,6 +2746,100 @@ class GatewayPauseTests(EngineCase):
         with open(self.path("summary.json")) as f:
             self.assertEqual(json.load(f)["end_reason"], "signal")
         self.assertEqual(len(self.fake.posts), 10)
+
+
+
+# ------------------------------------------------------------------ final money fixes
+
+class MoneyFixTests(EngineCase):
+    serp_only = Round3Tests.serp_only
+
+    def limited_run(self, with_get_receipt):
+        def serp(payload, key):                                      # provider 429 in a run body, no inline receipt
+            body = run_body(self.fake, "mrscraper", SERP, {"error": "Too Many Requests"}, provider_http=429)
+            del body["billing"]
+            if with_get_receipt:                                     # ... but Monid billed it: the GET shows the cost
+                self.fake.runs[body["runId"]] = [(200, {}, dict(body, cost={"value": 0.001, "currency": "USD"}))]
+            return 429, {"Retry-After": "5"}, body
+
+        self.serp_only(serp)
+        return self.run_engine([ROW_A], cap=5.0)
+
+    # 1
+    def test_rate_limited_run_charged_on_the_get_receipt_is_final(self):
+        state = self.limited_run(with_get_receipt=True)
+        self.assertEqual(self.fake.keys_for("mrscraper", SERP), [K("c0001.1c")])   # old code: a new paid run per round
+        self.assertEqual(len(self.fake.gets), 1)
+        self.assertEqual(state["spent"], 1000)
+
+    def test_at_most_five_rate_limit_resends_per_request(self):
+        state = self.limited_run(with_get_receipt=False)
+        self.assertEqual(self.fake.keys_for("mrscraper", SERP), [K("c0001.1c", a) for a in range(1, 7)])   # 1 + 5
+        self.assertEqual(state["companies"][0]["step1"], "failed")   # then the next tool; old code: until the bell
+        self.assertEqual(CFG["max_rate_limit_resends"], 5)
+
+    # 2
+    def test_rerun_after_a_crash_before_the_ledger_seeds_spent_from_the_outcome_lines(self):
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}, micro=25000))
+        real = engine.process_result
+
+        def crash(state, call, res, counts):
+            if call["endpoint"] == PEOPLE:
+                raise RuntimeError("the machine dies: the reply is on disk, its ledger row is not")
+            return real(state, call, res, counts)
+
+        engine.process_result = crash
+        try:
+            with self.assertRaises(RuntimeError):
+                self.run_engine([ROW_A], cap=5.0)
+        finally:
+            engine.process_result = real
+        with open(self.path("ledger.csv"), newline="") as f:
+            self.assertEqual(sum(float(r["cost_usd"]) for r in csv.DictReader(f)), 0)   # the ledger knows nothing
+        line = [o for o in self.outcomes() if o["endpoint"] == PEOPLE][0]
+        self.assertEqual((line["cost_micro"], line["cost_source"]), (25000, "billing"))
+        state = self.run_engine([ROW_A], cap=0.03)                   # same --run-id
+        self.assertEqual(state["spent"], 25000)                      # old code: 0, so the cap forgot the charge
+        self.assertEqual(len(self.fake.keys_for(OB, PEOPLE)), 1)     # tier 2 ($0.025) no longer fits under $0.03
+
+    # 3
+    def test_stuck_hold_is_booked_when_the_second_try_gets_a_gateway_error(self):
+        n = {"calls": 0}
+
+        def serp(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:
+                raise TimeoutError("timed out")                      # Monid may have run and billed this
+            return error(503, "UNAVAILABLE")                         # no runId: says nothing about that run
+
+        self.serp_only(serp)
+        state = self.run_engine([ROW_A], cap=5.0)
+        hold = engine.to_micro(CFG["tools"]["mrscraper"]["hold"])
+        with open(self.path("ledger.csv"), newline="") as f:
+            rows = [(r["outcome"], r["cost_source"]) for r in csv.DictReader(f) if r["tool"] == "mrscraper"]
+        self.assertEqual(rows, [("stuck", "hold_carried"), ("error", "no_run"), ("stuck_settled", "hold")])
+        self.assertEqual((state["spent"], state["carried"]), (hold, 0))   # old code: (0, 0), the hold was dropped
+
+    # 4
+    def test_409_key_in_use_is_not_a_try(self):
+        n = {"calls": 0}
+
+        def serp(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:
+                return error(409, "IDEMPOTENCY_KEY_IN_USE")
+            return 500, {}, run_body(self.fake, "mrscraper", SERP, None, micro=0, status="FAILED")
+
+        self.serp_only(serp)
+        self.run_engine([ROW_A], cap=5.0)
+        posts = [p for p in self.fake.posts if p["payload"]["endpoint"] == SERP]
+        # the 409, the same key again 60 s later (try 1), then the second try with a new key. old code: no :2
+        self.assertEqual([p["key"] for p in posts], [K("c0001.1c"), K("c0001.1c"), K("c0001.1c", 2)])
+        self.assertGreaterEqual(posts[1]["t"] - posts[0]["t"], 60)
+        self.assertEqual(engine.classify({"error": "", "http_status": 409, "headers": {}, "text": "",
+                                          "body": {"code": 409, "errorCode": "IDEMPOTENCY_KEY_IN_USE"}}), ("in_use", None))
+        self.assertEqual(engine.next_action({"tries": 2}, "in_use", False), "retry_same_key")
 
 
 if __name__ == "__main__":
