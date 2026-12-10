@@ -211,9 +211,10 @@ ROW_A = dict(zip(HEADER, ["Northwind Grocers Ltd", "northwindgrocers.co.uk", "Re
                           "High", "700001", "N"]))
 ROW_B = dict(zip(HEADER, ["Brightwell Energy plc", "brightwell.example", "Energy", "Bristol", "6000",
                           "N", "IT GRC 80 (2026-08-01)", " new CISO ", "Medium", "700002", ""]))
-ENGINE_COLUMNS = ["company_linkedin_url", "company_linkedin_source", "dm_rank", "tier", "tier_name", "title_family",
-                  "dm_full_name", "dm_first_name", "dm_last_name", "dm_title", "dm_linkedin_url", "dm_location",
-                  "dm_headline", "dm_summary", "dm_found_by", "profile_found_by", "warm_path_count", "notes"]
+ENGINE_COLUMNS = ["eng_company_linkedin_url", "eng_company_linkedin_source", "dm_rank", "dm_tier", "dm_tier_name",
+                  "dm_title_family", "dm_full_name", "dm_first_name", "dm_last_name", "dm_title", "dm_linkedin_url",
+                  "dm_location", "dm_headline", "dm_summary", "dm_found_by", "dm_profile_found_by",
+                  "dm_warm_path_count", "eng_notes"]
 
 
 class EngineCase(unittest.TestCase):
@@ -593,7 +594,7 @@ class BatchTests(EngineCase):
         self.assertTrue(all(j["done"] for j in state["jobs"]))
         _, rows_out = self.table("buyers_final.csv")
         self.assertEqual(len(rows_out), 1500)
-        self.assertIn("step 1 cap_reached", rows_out[0]["notes"])
+        self.assertIn("step 1 cap_reached", rows_out[0]["eng_notes"])
         self.assertEqual(rows_out[7]["Company name"], "Synthetic Co 0007")       # input order kept
 
     def test_spend_cap_is_never_exceeded(self):
@@ -617,7 +618,7 @@ class BatchTests(EngineCase):
         running = [float(r["spent_usd_after"]) for r in ledger]
         self.assertTrue(all(x <= 0.06 + 1e-9 for x in running))
         _, buyers = self.table("buyers_final.csv")
-        self.assertEqual(sum("step 2 cap_reached" in b["notes"] for b in buyers), 8)   # user change C: marked, not parked
+        self.assertEqual(sum("step 2 cap_reached" in b["eng_notes"] for b in buyers), 8)   # user change C: marked, not parked
         self.assertEqual([c["step2"] for c in state["companies"]].count("cap_reached"), 8)
         self.assertTrue(all(j["done"] for j in state["jobs"]))          # nobody is parked: the run ended normally
         with open(self.path("summary.json")) as f:
@@ -740,7 +741,7 @@ class RawReplyTests(EngineCase):
         self.assertEqual(self.lines("replies.jsonl", "t2"), [])
         _, rows1 = self.table("buyers_final.csv", "t1")
         _, rows2 = self.table("buyers_final.csv", "t2")
-        strip = lambda rows: [{k: v for k, v in r.items() if k != "run_id"} for r in rows]
+        strip = lambda rows: [{k: v for k, v in r.items() if k != "eng_run_id"} for r in rows]
         self.assertEqual(strip(rows1), strip(rows2))
         self.assertEqual([r["dm_full_name"] for r in rows2], ["Tobias Renn", "Maren Holt", "Ilse Varga"])
         self.assertEqual(len(self.outcomes("t1")), 2)                # raw file of run 1 untouched
@@ -837,8 +838,8 @@ class RateLimitTests(EngineCase):
         state = self.run_engine([ROW_A], cap=0.0)
         self.assertEqual(state["paused_until"]["outbound.dev__companies-resolve"], t0 + 90)
         posts = self.fake.posts
-        # the task stays on the tool, with a NEW key (the same key would replay a stored 429)
-        self.assertEqual([p["key"] for p in posts], [K("c0001.1a"), K("c0001.1a", 2)])
+        # the task stays on the tool. A gateway 429 stored nothing under the key: the SAME key is sent again
+        self.assertEqual([p["key"] for p in posts], [K("c0001.1a"), K("c0001.1a")])
         self.assertGreaterEqual(posts[1]["t"] - posts[0]["t"], 90)
         self.assertLess(posts[1]["t"] - posts[0]["t"], 90 + 2 * CFG["idle_poll_s"])
         self.assertEqual(self.lines("replies.jsonl")[0]["retry_after_header"], "30")
@@ -928,7 +929,7 @@ class RateLimitTests(EngineCase):
 
         self.clock.on_sleep = decide
         state = self.run_engine([ROW_A], cap=1.0, minutes=30)
-        self.assertEqual(self.fake.keys_for("mrscraper", "/serp/google"), [K("c0001.1c"), K("c0001.1c", 2)])
+        self.assertEqual(self.fake.keys_for("mrscraper", "/serp/google"), [K("c0001.1c"), K("c0001.1c")])
         self.assertEqual(state["blocked"], {})
         self.assertEqual(state["companies"][0]["step1"], "failed")
         self.assertEqual(state["companies"][0]["step2"], "failed")  # went on to step 2 by domain
@@ -960,7 +961,7 @@ class RateLimitTests(EngineCase):
         self.assertEqual(n["posts_when_paused"], 2)                  # resolve + the 402; nothing sent while paused
         self.assertGreater(len(self.fake.posts), 2)                  # resumed after the decision
         self.assertNotIn("wallet", state["blocked"])
-        self.assertEqual(self.fake.keys_for(OB, PEOPLE)[:2], [K("c0001.2a.t1"), K("c0001.2a.t1", 2)])   # new key
+        self.assertEqual(self.fake.keys_for(OB, PEOPLE)[:2], [K("c0001.2a.t1"), K("c0001.2a.t1")])   # a 402 stored nothing: same key
 
 
 class BellTests(EngineCase):
@@ -977,9 +978,9 @@ class BellTests(EngineCase):
         self.assertEqual([r["outcome"] for r in replies], ["ok", "ok"])   # the batch in flight finished
         self.assertEqual(state["batch_no"], 1)
         header, rows = self.table("buyers_final.csv")
-        self.assertEqual(header, ["run_id"] + HEADER + ENGINE_COLUMNS)
+        self.assertEqual(header, ["eng_run_id"] + HEADER + ENGINE_COLUMNS)
         self.assertEqual(len(rows), 2)
-        self.assertIn("not finished", rows[0]["notes"])
+        self.assertIn("not finished", rows[0]["eng_notes"])
         with open(self.path("summary.json")) as f:
             self.assertEqual(json.load(f)["end_reason"], "time bell")
 
@@ -1106,32 +1107,32 @@ class EndToEndTests(EngineCase):
         header, buyers = self.table("buyers_final.csv")
         # user change A: run_id, then EVERY input column with its original header, then the engine's columns
         self.assertEqual(header, [
-            "run_id", "Account", "Domain", "Industry", "UK HQ city", "Employees", "OneTrust user (Y/N + evidence)",
+            "eng_run_id", "Account", "Domain", "Industry", "UK HQ city", "Employees", "OneTrust user (Y/N + evidence)",
             "Top intent topics & scores (dates)", "Other triggers", "Intent tier", "ZoomInfo company ID",
-            "Already in DPG prospecting files?", "company_linkedin_url",
-            "company_linkedin_source", "dm_rank", "tier", "tier_name", "title_family", "dm_full_name",
+            "Already in DPG prospecting files?", "eng_company_linkedin_url",
+            "eng_company_linkedin_source", "dm_rank", "dm_tier", "dm_tier_name", "dm_title_family", "dm_full_name",
             "dm_first_name", "dm_last_name", "dm_title", "dm_linkedin_url", "dm_location", "dm_headline",
-            "dm_summary", "dm_found_by", "profile_found_by", "warm_path_count", "notes"])
+            "dm_summary", "dm_found_by", "dm_profile_found_by", "dm_warm_path_count", "eng_notes"])
         for b in buyers:                                   # carried through unchanged (even the odd spaces)
             src = ROW_A if b["Account"] == ROW_A["Account"] else ROW_B
             self.assertEqual({k: b[k] for k in HEADER}, src)
-        self.assertEqual([(b["Account"], b["dm_rank"], b["dm_full_name"], b["title_family"]) for b in buyers], [
+        self.assertEqual([(b["Account"], b["dm_rank"], b["dm_full_name"], b["dm_title_family"]) for b in buyers], [
             ("Northwind Grocers Ltd", "1", "Tobias Renn", "Head of Privacy"),
             ("Northwind Grocers Ltd", "2", "Maren Holt", "Data Protection Officer"),
             ("Northwind Grocers Ltd", "3", "Ilse Varga", "Privacy Counsel"),
             ("Brightwell Energy plc", "1", "Casper Dunmore", "CISO")])
         a, b = buyers[0], buyers[3]
-        self.assertEqual((a["company_linkedin_url"], a["company_linkedin_source"]),
+        self.assertEqual((a["eng_company_linkedin_url"], a["eng_company_linkedin_source"]),
                          ("https://www.linkedin.com/company/northwind-grocers", "ob_resolve_domain"))
-        self.assertEqual((a["tier"], a["tier_name"], a["dm_found_by"], a["profile_found_by"]),
+        self.assertEqual((a["dm_tier"], a["dm_tier_name"], a["dm_found_by"], a["dm_profile_found_by"]),
                          ("1", "Primary", "ob_people", "apify_full_co"))
         self.assertEqual(a["dm_linkedin_url"], "https://www.linkedin.com/in/tobias-renn-22")
         self.assertEqual(a["dm_headline"], "Head of Privacy at Northwind Grocers")
-        self.assertEqual([x["warm_path_count"] for x in buyers], ["3", "1", "0", "1"])
-        self.assertEqual(buyers[2]["profile_found_by"], "apify_full_name")       # found by 3b
-        self.assertEqual((b["company_linkedin_url"], b["company_linkedin_source"]),
+        self.assertEqual([x["dm_warm_path_count"] for x in buyers], ["3", "1", "0", "1"])
+        self.assertEqual(buyers[2]["dm_profile_found_by"], "apify_full_name")       # found by 3b
+        self.assertEqual((b["eng_company_linkedin_url"], b["eng_company_linkedin_source"]),
                          ("https://www.linkedin.com/company/brightwell-energy", "mrscraper"))
-        self.assertEqual((b["tier"], b["tier_name"], b["dm_found_by"]), ("2", "Technical", "anyapi_leads"))
+        self.assertEqual((b["dm_tier"], b["dm_tier_name"], b["dm_found_by"]), ("2", "Technical", "anyapi_leads"))
         self.assertEqual(b["dm_linkedin_url"], "https://www.linkedin.com/in/casper-dunmore-9")  # member-id resolved
 
         header, warm = self.table("warm_paths.csv")
@@ -1282,8 +1283,8 @@ class EndToEndTests(EngineCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]["Account"], rows[0]["dm_full_name"], rows[0]["dm_rank"]),
                          ("Brightwell Energy plc", "", ""))
-        self.assertIn("no decision maker found", rows[0]["notes"])
-        self.assertIn("step 1 failed", rows[0]["notes"])
+        self.assertIn("no decision maker found", rows[0]["eng_notes"])
+        self.assertIn("step 1 failed", rows[0]["eng_notes"])
         # step 1 failed: step 2 used the domain and the name
         people_posts = [p for p in self.fake.posts if p["payload"]["endpoint"] == PEOPLE]
         self.assertEqual(people_posts[0]["payload"]["input"]["body"]["company"],
@@ -1541,7 +1542,7 @@ class ReplayTests(EngineCase):
         self.assertTrue(any(l.startswith("NEEDS_DECISION") for l in self.out))
         self.assertEqual({c["step2"] for c in state["companies"]}, {"pending"})
         _, buyers = self.table("buyers_final.csv")
-        self.assertIn("step 2 not finished", buyers[0]["notes"])
+        self.assertIn("step 2 not finished", buyers[0]["eng_notes"])
 
     def test_2b_runs_only_after_every_2a_tier_really_answered(self):
         n = {"calls": 0}
@@ -1558,7 +1559,7 @@ class ReplayTests(EngineCase):
             self.fake, "anyapi", "/linkedin.search_leads", {"data": {"items": []}}, micro=60000))
         self.run_engine([ROW_A], cap=5.0, minutes=30)
         order = [p["key"] for p in self.fake.posts if p["payload"]["endpoint"] != RESOLVE]
-        self.assertEqual(order, [K("c0001.2a.t1"), K("c0001.2a.t2"), K("c0001.2a.t2", 2), K("c0001.2a.t3"),
+        self.assertEqual(order, [K("c0001.2a.t1"), K("c0001.2a.t2"), K("c0001.2a.t2"), K("c0001.2a.t3"),
                                  K("c0001.2b.t1"), K("c0001.2b.t2"), K("c0001.2b.t3")])
 
     def test_blocked_run_pauses_all_calls_like_a_402(self):
@@ -1619,7 +1620,7 @@ class RerunTests(EngineCase):
         state = self.run_engine([ROW_A], cap=5.0)
         self.assertGreater(first, 0)
         self.assertEqual(count(), first)                             # every ok reply came from the cache: no call
-        self.assertEqual(state["spent"], 0)
+        self.assertEqual(state["spent"], 12000)                      # seeded from this run's ledger: 3 x $0.004
 
     def test_rerun_goes_on_from_the_next_attempt_after_a_rate_limit(self):
         n = {"calls": 0}
@@ -1789,7 +1790,7 @@ class StepRuleTests(EngineCase):
         self.assertEqual([o for o in self.outcomes() if o["step"] == 3], [])   # 3a/3b/3c/3d can't match: not paid for
         self.assertEqual(self.fake.keys_for(APIFY, BY_NAME), [])
         _, buyers = self.table("buyers_final.csv")
-        self.assertIn("step 3 failed", buyers[0]["notes"])
+        self.assertIn("step 3 failed", buyers[0]["eng_notes"])
 
     def test_2a_never_sends_an_empty_domain(self):
         self.fake.on(OB, RESOLVE, lambda p, k: ok(self.fake, OB, RESOLVE, NOT_FOUND))
@@ -1857,9 +1858,9 @@ class OutputLabelTests(EndToEndTests):
         _, warm = self.table("warm_paths.csv")
         got = {w["connection_full_name"]: w["connection_linkedin_source"] for w in warm}
         self.assertEqual(got, {"Petra Lind": "profile_link", "Orla Venn": "raw_reply", "Quentin Marsh": "cap_reached"})
-        self.assertEqual(buyers[0]["profile_found_by"], "apify_full_co")
-        self.assertIn("step 3 cap_reached", buyers[1]["notes"])
-        self.assertIn("step 3 cap_reached", buyers[2]["notes"])
+        self.assertEqual(buyers[0]["dm_profile_found_by"], "apify_full_co")
+        self.assertIn("step 3 cap_reached", buyers[1]["eng_notes"])
+        self.assertIn("step 3 cap_reached", buyers[2]["eng_notes"])
         self.assertLessEqual(state["spent"], 33000)
         self.assertTrue(all(j["done"] for j in state["jobs"]))      # marked, not parked: the run ended by itself
         with open(self.path("summary.json")) as f:
@@ -1888,11 +1889,12 @@ class OutputLabelTests(EndToEndTests):
         state = self.run_engine(rows, cap=5.0)
         self.assertEqual(self.fake.keys_for("mrscraper", "/serp/google"), [K("c0001.1c"), K("c0001.1c")])   # same request, same key
         self.assertEqual(state["carried"], 0)
-        self.assertEqual(sum(1 for j in state["jobs"] if j["carry"]), 0)
+        self.assertEqual(sum(1 for r in state["requests"].values() if r["carry"]), 0)
         with open(self.path("ledger.csv"), newline="") as f:
             ledger = [r for r in csv.DictReader(f) if r["tool"] == "mrscraper"]
         self.assertEqual([(r["outcome"], r["cost_source"]) for r in ledger],
-                         [("stuck", "hold_carried"), ("ok", "billing"), ("stuck_settled", "hold")])
+                         [("stuck", "hold_carried"), ("ok", "billing")])      # one request, one hold, one receipt
+        self.assertEqual(state["spent"], 1000)
         with open(self.path("summary.json")) as f:
             summary = json.load(f)
         self.assertEqual((summary["carried_holds_usd"], summary["carried_holds"]), (0.0, 0))
@@ -1932,6 +1934,19 @@ class CmdRunTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             code = engine.cmd_run(self.args)
         return code, out.getvalue()
+
+    def test_refuses_an_input_column_named_like_an_engine_column(self):
+        self.approve()
+        with open(self.input, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(HEADER + ["eng_notes"])
+            w.writerow([ROW_A[h] for h in HEADER] + ["mine"])
+        code, text = self.run_cmd()
+        self.assertEqual(code, 2)
+        self.assertIn("REFUSED", text)
+        self.assertIn("eng_notes", text)                             # the colliding header is named
+        self.assertFalse(os.path.exists(engine.LOCK_PATH))
+        self.assertFalse(os.path.exists(engine.RUNS_DIR))
 
     def test_refuses_without_approved_and_makes_no_call(self):
         engine.transport = lambda *a: self.fail("a call was made without approval")
@@ -2034,9 +2049,16 @@ class HookBashTests(unittest.TestCase):
               "cp /tmp/other.py engine.py", "rm -f config.json", "truncate -s 0 APPROVED",
               "git checkout -- engine.py", "git restore config.json", "git stash push engine.py",
               "python3 engine.py approve", "cd /repo && python3 ./engine.py approve",
-              "python3 -c \"open('config.json', 'w').write('{}')\""]
+              "python3 -c \"open('config.json', 'w').write('{}')\"",
+              # the reviewer's bypasses
+              "python3 -c \"import engine; engine.cmd_approve(None)\"", "python3 -c \"open('APP'+'ROVED','w')\"",
+              "perl -pi -e 's/600/900/' engine.py", "python3 - <<'X'\nimport engine\nengine.cmd_approve(None)\nX",
+              "cat /tmp/x > engine.py", "cat /tmp/x > ./approved", "cat engine.py; rm config.json",
+              "grep -n x engine.py && python3 engine.py approve", "sha256sum engine.py | tee APPROVED",
+              "bash -c 'echo x > conf*.json'", "git diff --output=engine.py", "sed -n 1p engine.py -i"]
     READS = ["cat engine.py", "grep -n max_in_flight config.json", "sed -n 1,20p engine.py", "wc -l engine.py 2>&1",
-             "python3 -m unittest tests/test_engine.py -v", "sha256sum engine.py config.json", "cat APPROVED",
+             "python3 -m unittest tests/test_engine.py -v", "cat APPROVED", "cat engine.py > /tmp/x",
+             "grep -n hold config.json | head -5", "git diff engine.py", "git log --oneline -3 -- config.json",
              "rm -f notes.txt", "echo hi > /tmp/out.txt", "sed -i s/a/b/ tests/test_engine.py", "ls -la",
              "tail -f runs/x/status.json", "diff engine.py /tmp/engine_old.py"]
 
@@ -2062,17 +2084,26 @@ class HookBashTests(unittest.TestCase):
 class OnePaidCallTests(EngineCase):
     def test_next_action_is_the_whole_rule(self):
         act = lambda tries, outcome, charged: engine.next_action({"tries": tries}, outcome, charged)
-        self.assertEqual(act(1, "ok", True), "parse")
-        self.assertEqual(act(1, "ok", False), "parse")
-        self.assertEqual(act(1, "stuck", False), "retry_same_key")       # no reply: second try, same key
-        self.assertEqual(act(1, "error", False), "retry_new_key")        # failed, not charged: second try
-        self.assertEqual(act(1, "error", True), "next_tool")             # charged: final, never re-called
-        self.assertEqual(act(1, "cant", False), "next_tool")
-        self.assertEqual(act(2, "stuck", False), "next_tool")            # never a third time
-        self.assertEqual(act(2, "error", False), "next_tool")
-        for tries in (0, 1, 2, 7):                                       # rate limits and wallet are not tries
+        table = {   # (outcome, charged) -> action after try 1, after try 2
+            ("ok", True): ("parse", "parse"), ("ok", False): ("parse", "parse"),
+            ("stuck", False): ("retry_same_key", "next_tool"),           # no reply: second try, same key
+            ("stuck", True): ("next_tool", "next_tool"),
+            ("error", False): ("retry_new_key", "next_tool"),            # failed, not charged: second try
+            ("error", True): ("next_tool", "next_tool"),                 # charged: final, never re-called
+            ("cant", False): ("next_tool", "next_tool"), ("cant", True): ("next_tool", "next_tool"),
+            ("rate_limited", False): ("rate_limit", "rate_limit"),       # not a try, whatever the count
+            ("rate_limited", True): ("next_tool", "next_tool"),          # charged: final, NEVER sent again
+            ("wallet", False): ("wallet", "wallet"),
+            ("wallet", True): ("next_tool", "next_tool"),
+        }
+        self.assertEqual(len(table), 12)                                 # every (outcome, charged) pair
+        for (outcome, charged), (first, second) in table.items():
+            self.assertEqual(act(1, outcome, charged), first, (outcome, charged, 1))
+            self.assertEqual(act(2, outcome, charged), second, (outcome, charged, 2))
+        for tries in (0, 1, 2, 7):                                       # never a third time
             self.assertEqual(act(tries, "rate_limited", False), "rate_limit")
             self.assertEqual(act(tries, "wallet", False), "wallet")
+            self.assertEqual(act(tries, "rate_limited", True), "next_tool")
         self.assertEqual(CFG["max_tries"], 2)
 
     def people_then_nothing(self, first):
@@ -2183,7 +2214,7 @@ class OnePaidCallTests(EngineCase):
 
         self.fake.on(OB, RESOLVE, route)
         state = self.run_engine([ROW_A], cap=0.0)
-        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a", a) for a in (1, 2, 3, 4, 5)])
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a", a) for a in (1, 1, 1, 1, 2)])
         self.assertEqual(state["companies"][0]["step1"], "ok")
 
 
@@ -2296,8 +2327,8 @@ class LinkedInShapeTests(unittest.TestCase):
             "/in/name/en": "https://www.linkedin.com/in/name",
             "https://de.linkedin.com/in/name/?originalSubdomain=uk": "https://www.linkedin.com/in/name",
             "http://ca.linkedin.com/in/Jane-Doe": "https://www.linkedin.com/in/jane-doe",
-            "https://www.linkedin.com/showcase/acme-cloud/": "https://www.linkedin.com/company/acme-cloud",
-            "https://www.linkedin.com/school/leeds-uni/": "https://www.linkedin.com/company/leeds-uni",
+            "https://www.linkedin.com/showcase/acme-cloud/": "https://www.linkedin.com/showcase/acme-cloud",
+            "https://www.linkedin.com/school/leeds-uni/": "https://www.linkedin.com/school/leeds-uni",
             "//duckduckgo.com/l/?uddg=https%3A%2F%2Fuk.linkedin.com%2Fin%2Fhale-ibsen-5&rut=8f2a9c":
                 "https://www.linkedin.com/in/hale-ibsen-5",
             "https://www.bing.com/ck/a?!&&p=abc&u=a1aHR0cHM6Ly91ay5saW5rZWRpbi5jb20vaW4vaGFsZS1pYnNlbi01&ntb=1":
@@ -2376,6 +2407,204 @@ class OnlyPeopleTests(unittest.TestCase):
         got = self.names(givenRecommendations=[{"givenTo": "Cher", "description": "x"}],
                          receivedRecommendations=[{"givenBy": "Orla Venn", "description": "y"}])
         self.assertEqual(got, [("recommendation_given", "Cher"), ("recommendation_received", "Orla Venn")])
+
+
+# ------------------------------------------------------------------ fix round 3
+
+SERP = "/serp/google"
+
+
+class Round3Tests(EngineCase):
+    def serp_only(self, serp):
+        """Step 1 reaches 1c (resolve finds nothing); everything after it finds nothing."""
+        self.fake.on(OB, RESOLVE, lambda p, k: ok(self.fake, OB, RESOLVE, NOT_FOUND))
+        self.fake.on("mrscraper", SERP, serp)
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}))
+        self.fake.on("anyapi", "/linkedin.search_leads", lambda p, k: ok(
+            self.fake, "anyapi", "/linkedin.search_leads", {"data": {"items": []}}))
+
+    def serp_ledger(self):
+        with open(self.path("ledger.csv"), newline="") as f:
+            return [(r["idempotency_key"].rsplit(":", 1)[1], r["outcome"], r["cost_source"])
+                    for r in csv.DictReader(f) if r["tool"] == "mrscraper"]
+
+    # 1: a charged reply is final, also when it is a rate limit
+    def test_charged_rate_limited_reply_is_final(self):
+        def serp(payload, key):                                      # the provider said 429, Monid billed the call
+            return 429, {"Retry-After": "10"}, run_body(self.fake, "mrscraper", SERP, {"organic": []}, micro=1000,
+                                                        provider_http=429)
+
+        self.serp_only(serp)
+        t0 = self.clock.now()
+        state = self.run_engine([ROW_A], cap=5.0)
+        self.assertEqual(self.fake.keys_for("mrscraper", SERP), [K("c0001.1c")])   # old code: a new paid run per round
+        self.assertEqual(state["spent"], 1000)
+        self.assertEqual(state["companies"][0]["step1"], "failed")
+        self.assertEqual(state["paused_until"]["mrscraper__serp-google"], t0 + 70)   # the tool still rests
+        self.assertEqual(self.fake.gets, [])                         # 12: no receipt GET for a rate-limited reply
+
+    def test_no_receipt_get_for_an_uncharged_rate_limited_run(self):
+        n = {"calls": 0}
+
+        def serp(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:
+                body = run_body(self.fake, "mrscraper", SERP, None, status="FAILED", provider_http=429)
+                del body["billing"]
+                return 429, {"Retry-After": "10"}, body
+            return ok(self.fake, "mrscraper", SERP, {"organic": []}, micro=1000)
+
+        self.serp_only(serp)
+        state = self.run_engine([ROW_A], cap=5.0)
+        self.assertEqual(self.fake.gets, [])
+        self.assertEqual(self.fake.keys_for("mrscraper", SERP), [K("c0001.1c"), K("c0001.1c", 2)])   # stored: new key
+        self.assertEqual(state["spent"], 1000)
+
+    # 2: stuck, then a gateway 429 on the same key
+    def stuck_then_429(self, minutes):
+        n = {"calls": 0}
+
+        def serp(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:
+                raise TimeoutError("timed out")                      # Monid may have run and billed this
+            if n["calls"] == 2:
+                return error(429, "RATE_LIMITED", {"Retry-After": "5"})
+            return ok(self.fake, "mrscraper", SERP, {"organic": []}, micro=1000)
+
+        self.serp_only(serp)
+        return self.run_engine([ROW_A], cap=5.0, minutes=minutes)
+
+    def test_stuck_then_gateway_429_keeps_the_key_and_books_the_charge_once(self):
+        state = self.stuck_then_429(minutes=600)
+        self.assertEqual(self.fake.keys_for("mrscraper", SERP), [K("c0001.1c")] * 3)   # old code: ..., :1, :2
+        self.assertEqual(self.serp_ledger(), [("1", "stuck", "hold_carried"), ("1", "rate_limited", "no_charge"),
+                                              ("1", "ok", "billing")])
+        self.assertEqual((state["spent"], state["carried"]), (1000, 0))
+
+    def test_stuck_hold_stays_reserved_through_a_gateway_429(self):
+        state = self.stuck_then_429(minutes=1.5)                     # the bell rings during the break after the 429
+        self.assertEqual(len(self.fake.keys_for("mrscraper", SERP)), 2)
+        self.assertEqual(state["carried"], engine.to_micro(CFG["tools"]["mrscraper"]["hold"]))   # old code: 0
+        self.assertEqual(state["spent"], 0)
+
+    # 3: one attempt counter per request
+    def test_two_jobs_with_the_same_request_never_share_a_try_key(self):
+        def serp(payload, key):
+            return 500, {}, run_body(self.fake, "mrscraper", SERP, None, micro=0, status="FAILED")
+
+        self.serp_only(serp)
+        rows = [dict(ROW_A, Account="Samename Trading", Domain="one.example"),
+                dict(ROW_A, Account="Samename Trading", Domain="one.example")]
+        state = self.run_engine(rows, cap=5.0)
+        keys = [p["real_key"] for p in self.fake.posts if p["payload"]["endpoint"] == SERP]
+        self.assertEqual([k.rsplit(":", 1)[1] for k in keys], ["1", "2"])    # two tries for the request, in all
+        self.assertEqual(len(set(keys)), len(keys))                  # old code: job B sent :1 and :2 again
+        self.assertEqual([c["step1"] for c in state["companies"]], ["failed", "failed"])
+
+    def test_a_replayed_key_is_booked_once_across_a_rerun(self):
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}, micro=4000))
+        first = self.run_engine([ROW_A], cap=5.0)
+        os.remove(self.path("replies.jsonl"))                        # as if the replies never reached the disk
+        second = self.run_engine([ROW_A], cap=5.0)
+        self.assertEqual(first["spent"], 12000)
+        self.assertEqual(second["spent"], 12000)                     # seeded from the ledger; the replays cost 0
+        self.assertEqual(len(self.fake.keys_for(OB, PEOPLE)), 6)
+
+    def test_rerun_spend_counts_against_the_cap(self):
+        rows = self.distinct_companies("ABCD")
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}, micro=25000))
+        first = self.run_engine(rows[:2], cap=0.16)                  # 2 companies x 3 tiers x $0.025 = $0.15
+        second = self.run_engine(rows, cap=0.16)                     # same --run-id: $0.01 left, no room for a call
+        self.assertEqual(first["spent"], 150000)
+        self.assertEqual(second["spent"], 150000)                    # old code: started again from 0
+        self.assertEqual(len(self.fake.keys_for(OB, PEOPLE)), 6)
+
+    # 6: a rerun never makes a third call
+    def test_rerun_after_two_stuck_tries_makes_no_third_call(self):
+        def route(payload, key):
+            raise TimeoutError("timed out")
+
+        self.fake.on(OB, RESOLVE, route)
+        self.run_engine([ROW_A], cap=1.0)
+        first = self.fake.keys_for(OB, RESOLVE)
+        self.assertEqual(first, [K("c0001.1a")] * 2 + [K("c0001.1b")] * 2)
+        state = self.run_engine([ROW_A], cap=1.0)
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), first)     # old code: sent each key a third time
+        self.assertEqual(state["companies"][0]["step1"], "failed")
+
+    # 4: poll 429s can not hold a call forever
+    def test_poll_429_forever_ends_as_stuck_within_one_extra_timeout(self):
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, people_out(
+            "Northwind Grocers", "northwind-grocers", [person_row("Maren Holt", "Data Protection Officer", "maren-holt-11")])))
+
+        def route(payload, key):
+            run_id = self.fake.new_id()
+            self.fake.runs[run_id] = [(429, {"Retry-After": "30"}, {"code": 429, "message": "slow down",
+                                                                    "errorCode": "RATE_LIMITED"})]
+            return 202, {}, accepted(run_id)
+
+        self.fake.on(APIFY, BY_NAME, route)
+        self.run_engine([ROW_A], cap=1.0)                            # old code: never returns
+        timeout = CFG["tools"]["apify_full_co"]["timeout_s"]
+        first = [o for o in self.outcomes() if o["task_id"] == "c0001.d1.3a"]
+        self.assertEqual([o["outcome"] for o in first], ["stuck", "stuck"])   # then the second try polls, then 3b
+        post = [p for p in self.fake.posts if p["payload"]["endpoint"] == BY_NAME][0]
+        gets = [g["t"] for g in self.fake.gets]
+        first_call_gets = [t for t in gets if t - post["t"] <= 2 * timeout + CFG["poll_interval_s"]]
+        self.assertGreater(first_call_gets[-1] - post["t"], timeout)             # the 429 waits were added ...
+        self.assertGreaterEqual(min(t for t in gets if t not in first_call_gets) - first_call_gets[-1], 60)   # ... once
+
+    # 7: a rate-limited reply in an old run is neither cached nor indexed
+    def test_cache_load_checks_rate_limit_before_the_people_index(self):
+        old = os.path.join(self.runs_dir, "old")
+        os.makedirs(old)
+        body = {"runId": "r", "status": "COMPLETED", "output": {
+            "retryAfterSeconds": 30, "data": [{"full_name": "Quill Marlowe", "linkedin_url": "linkedin.com/in/quill-m"}]}}
+        with open(os.path.join(old, "replies.jsonl"), "w") as f:
+            f.write(json.dumps({"kind": "reply", "http_status": 200, "response": json.dumps(body)}) + "\n")
+            f.write(json.dumps({"kind": "outcome", "outcome": "ok", "reply_line": 1, "provider": OB,
+                                "endpoint": PEOPLE, "input": {"body": {}}}) + "\n")
+        state = {"runs_dir": self.runs_dir, "cache": {}, "people_index": {}}
+        engine.load_raw_cache(state)
+        self.assertEqual((state["cache"], state["people_index"]), ({}, {}))
+
+    # 8: engine columns can not overwrite input columns
+    def test_input_column_named_like_an_engine_column_is_refused(self):
+        self.assertEqual(engine.colliding_columns([dict(ROW_A, dm_rank="x", eng_notes="y", notes="fine")]),
+                         ["dm_rank", "eng_notes"])
+        with self.assertRaisesRegex(ValueError, "dm_rank"):
+            self.run_engine([dict(ROW_A, dm_rank="x")])
+        self.assertEqual(self.fake.posts, [])
+        self.assertTrue(all(c.startswith(("eng_", "dm_")) for c in CFG["buyers_columns"]))
+
+    def test_input_columns_called_notes_or_run_id_are_kept(self):
+        self.fake.on(OB, RESOLVE, lambda p, k: ok(self.fake, OB, RESOLVE, NOT_FOUND))
+        self.run_engine([dict(ROW_A, notes="my note", run_id="theirs", tier="A")], cap=0.0)
+        _, rows = self.table("buyers_final.csv")
+        self.assertEqual((rows[0]["notes"], rows[0]["run_id"], rows[0]["tier"]), ("my note", "theirs", "A"))
+        self.assertEqual(rows[0]["eng_run_id"], "t1")
+
+    # 9: only /company/ is a company page
+    def test_school_and_showcase_pages_are_not_the_company(self):
+        company = {"linkedin_url": "", "linkedin_source": ""}
+        self.assertFalse(engine.set_company_linkedin(company, "https://www.linkedin.com/school/leeds-uni/", "x"))
+        self.assertFalse(engine.set_company_linkedin(company, "linkedin.com/showcase/acme-cloud", "x"))
+        self.assertEqual(company["linkedin_url"], "")
+        self.assertTrue(engine.set_company_linkedin(company, "uk.linkedin.com/company/Acme-Cloud?trk=x", "x"))
+        self.assertEqual(company["linkedin_url"], "https://www.linkedin.com/company/acme-cloud")
+
+    # 10: names with initials
+    def test_urls_near_name_matches_names_with_initials(self):
+        near = lambda name, text: [e for e, _, _ in engine.urls_near_name({"name": name}, text)]
+        self.assertEqual(near("J. R. Smith", "Speakers: [J. R. Smith](https://uk.linkedin.com/in/jr-smith-1)"), [True])
+        self.assertEqual(near("J R Smith", "Speakers: [J. R. Smith](https://uk.linkedin.com/in/jr-smith-1)"), [True])
+        self.assertEqual(near("J. R. Smith", "J R Smith | https://www.linkedin.com/in/jr-smith-1"), [True])
+        self.assertEqual(near("Jane Roe", "Great post. Jane Roe (https://linkedin.com/in/jane-roe)"), [True])
+        self.assertEqual(near("Jane Roe", "Mary Jane Roe (https://linkedin.com/in/jane-roe)"), [False])
+        self.assertEqual(near("R. Smith", "J. R. Smith (https://linkedin.com/in/jr-smith-1)"), [False])
 
 
 if __name__ == "__main__":

@@ -168,7 +168,7 @@
   "index_context_keys": ["headline", "givenToHeadline", "givenByHeadline", "title", "job_title", "description", "summary", "about"],
   "stopwords": ["the", "and", "of", "at", "for", "in", "a", "an", "to", "on", "with", "by", "ltd", "limited", "plc", "llp", "group", "holdings", "uk", "co", "company", "inc", "international", "services", "linkedin"],
 
-  "buyers_columns": ["company_linkedin_url", "company_linkedin_source", "dm_rank", "tier", "tier_name", "title_family", "dm_full_name", "dm_first_name", "dm_last_name", "dm_title", "dm_linkedin_url", "dm_location", "dm_headline", "dm_summary", "dm_found_by", "profile_found_by", "warm_path_count", "notes"],
+  "buyers_columns": ["eng_run_id", "eng_company_linkedin_url", "eng_company_linkedin_source", "dm_rank", "dm_tier", "dm_tier_name", "dm_title_family", "dm_full_name", "dm_first_name", "dm_last_name", "dm_title", "dm_linkedin_url", "dm_location", "dm_headline", "dm_summary", "dm_found_by", "dm_profile_found_by", "dm_warm_path_count", "eng_notes"],
   "warm_columns": ["run_id", "company_name", "company_linkedin_url", "dm_rank", "dm_full_name", "dm_title", "dm_linkedin_url", "relationship_type", "relationship", "connection_full_name", "connection_headline", "connection_linkedin_url", "connection_linkedin_source", "item_section", "item_title", "item_date", "item_publisher_or_issuer", "item_description", "item_url", "item_extra", "evidence"],
   "ledger_columns": ["ts", "run_id", "batch", "task_id", "tool", "provider", "endpoint", "idempotency_key", "monid_run_id", "outcome", "hold_usd", "cost_usd", "cost_source", "spent_usd_after"]
 }

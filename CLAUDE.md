@@ -10,8 +10,10 @@
   send SIGINT or SIGTERM once: it finishes the batch in flight, writes the files, releases
   `engine.lock` and exits.
 - While `engine.lock` exists, a PreToolUse hook denies edits to those three files.
-  The same hook checks Bash: a command that writes, moves, deletes or approves one of them
-  (`sed -i`, `>`, `tee`, `mv`, `rm`, `git checkout`, `engine.py approve`, ...) is denied; reading is allowed.
+  The same hook checks Bash, strictly: a command that mentions engine, `config.json` or "approv"
+  is denied unless it is one read-only command (`cat`, `head`, `tail`, `grep`, `rg`, `wc`, `diff`,
+  `sed -n`, `less`, `ls`, `git diff/log/show`, `python3 -m unittest`, or a pipe of them); inline
+  code (`python -c`, `perl -e`, `sh -c`, heredocs into an interpreter) is denied too.
 - Raw files in `runs/<run_id>/` (`requests.jsonl`, `replies.jsonl`, `ledger.csv`) are append-only.
   Never rewrite or delete them.
 

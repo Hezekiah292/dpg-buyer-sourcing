@@ -227,7 +227,7 @@ company name. Confident = the result's name equals the person's name
 non-stopword token with Ctx). Name tests are exact: normalized full-name equality, never
 "starts with" or a substring. For a SERP title "Name - Role - Company | LinkedIn" the name part is
 compared; in a fetched page, a piece of the text next to the link (link text, line, sentence part)
-must BE the name.
+must BE the name. Dots are dropped before comparing, so "J. R. Smith" equals "J R Smith".
 
 4a. `apify` `/harvestapi/linkedin-profile-search-by-name`
     `{"body": {"profileScraperMode": "Short", "firstName": F, "lastName": L, "strictSearch": true, "maxItems": 3}}`
@@ -256,7 +256,8 @@ LinkedIn URLs: ONE regex, used everywhere.
   or any 2-letter country subdomain (`uk.`, `de.`, `ca.` ...). A bare path (`/in/x`) is accepted
   when it is the whole value.
 - person paths: `/in/<slug>` and the old `/pub/<name>/<a>/<b>/<c>` (kept whole as the person key).
-- company paths: `/company/<slug>`, `/showcase/<slug>`, `/school/<slug>`.
+- organisation paths: `/company/<slug>`, `/showcase/<slug>`, `/school/<slug>`, each kept as its
+  own path type. Only `/company/` counts as a company LinkedIn page.
 - the text is URL-decoded first (so `https%3A%2F%2Fuk.linkedin.com%2Fin%2Fname` and
   percent-encoded UTF-8 slugs work) and DuckDuckGo `uddg=` / Bing `u=a1<base64>` wrappers are opened.
 - slug characters: letters, digits, hyphen, underscore. The slug ends at the first other
@@ -295,11 +296,11 @@ or `/company/`.
    `runs/*/replies.jsonl`. Index each successful reply (outcome `ok`) by
    `request_key = sha256(provider + endpoint + canonical JSON of input)`. A task
    whose request_key is in the cache uses the cached reply: no call, cost 0, and
-   it doesn't count toward the 600. `is_rate_limited` (rule 8) is run again on every cached
-   reply at start and the ones that match are dropped, so an old bad reply is never reused.
-   Successful replies of the current run join the cache too. If a stuck call's task later gets
-   its output from the cache, its reserved hold is settled (booked as spent, ledger row
-   `stuck_settled`), never left reserved.
+   it doesn't count toward the 600. `is_rate_limited` (rule 8) is run again on every stored
+   reply at start, BEFORE it is cached or indexed, and the ones that match are dropped, so an old
+   bad reply is never reused. Successful replies of the current run join the cache too. If a
+   task leaves a tool while a stuck call's hold is still reserved, the hold is settled (booked as
+   spent, ledger row `stuck_settled`), never left reserved.
 4. **Raw-reply people index** (for step 4-raw): walk every reply JSON (cache and
    new; not rate-limited replies). For every dict holding a value that is a LinkedIn person URL, index
    normalized-name → URL for each name-ish value in the same dict (`name`,
@@ -326,11 +327,15 @@ or `/company/`.
    flight always finishes (the engine never abandons calls in flight). Then the
    final files are written. Final files are also rewritten after every batch,
    so a file is always there.
-7. **One paid call, and stuck calls.** Each request (one task on one tool) is made ONCE. It may
-   be made a second time only if the first try got no reply (stuck) or was not charged. Never a
-   third time: after two tries the task moves to the next tool. A reply that was charged
-   (cost > 0) is final, whatever it contains: it is never re-called. The whole rule is one
-   function, `next_action(job, outcome, charged)`.
+7. **One paid call, and stuck calls.** Each request (provider + endpoint + input) is made ONCE.
+   It may be made a second time only if the first try got no reply (stuck) or was not charged.
+   Never a third time: after two tries the task moves to the next tool. A reply that was charged
+   (cost > 0) is final, whatever it contains, a rate limit included: it is never re-called. The
+   whole rule is one function, `next_action(req, outcome, charged)`, which checks `charged` before
+   anything else but ok. The attempt number, the tries, the retry wait and the reserved hold are
+   kept ONCE per request (`state["requests"][request_key]`) and shared by every job that needs the
+   request, so two jobs never send the same key for different tries, and a request that is over
+   is never sent again by any job.
    - Stuck = no final reply by the tool's timeout (in config; the timeout covers the whole call,
      connect + send + read), or the connection broke. The second try runs 60 s later: if the POST
      returned a Monid runId it only polls that runId; otherwise it re-POSTs with the SAME
@@ -344,10 +349,14 @@ or `/company/`.
    a key named `retryAfter` / `retryAfterSeconds` / `retry_after` anywhere in the output;
    `output.status` or the error text matching
    `(?i)rate.?limit|too many requests|quota exceeded|throttl`. Such a reply is never data, never
-   cached, never booked at the hold, and does not count as a try. It pauses that tool
-   (provider+endpoint) for `retry_after + 60` s;
-   with no number given, 60 + 60 s. The task stays on that tool and runs after
-   the break with a NEW idempotency key (the same key would make Monid replay the stored 429).
+   cached, never booked at the hold, and no receipt GET is made for it. It pauses that tool
+   (provider+endpoint) for `retry_after + 60` s; with no number given, 60 + 60 s.
+   If it was charged (it carries a receipt > 0) it is final (rule 7): the task moves to the next
+   tool. If it was not charged it does not count as a try: the task stays on that tool and runs
+   after the break. A rate limit inside a run body (it has a `runId`, so Monid stored it under the
+   key) is sent again with a NEW idempotency key. A gateway 429 (Error body, no `runId`, nothing
+   stored) is sent again with the SAME key and the same attempt; if that key belonged to a stuck
+   try, its hold stays reserved until the key returns a final reply.
    If `retry_after > 300` s: the tool is paused until a decision,
    `runs/<run_id>/needs_decision.json` is written (tool, retry_after, time,
    queued task count), and a line is printed to stdout starting
@@ -361,7 +370,8 @@ or `/company/`.
    - 402, `WALLET_INSUFFICIENT_FUNDS` or `status == BLOCKED` (a workspace budget / wallet
      control refused the run): pause ALL new calls, write needs_decision (tool `wallet`), keep
      finishing the batch in flight. It does not cascade through the tools.
-     `{"action":"resume"}` in `decisions/wallet.json` resumes; the task retries with a new key.
+     `{"action":"resume"}` in `decisions/wallet.json` resumes; the task retries with the same key
+     after a 402 (nothing was stored) and a new key after a BLOCKED run (same rule as rule 8).
    - 400 (incl. `MAX_COST_EXCEEDED`), 404, 410, 422, or a
      provider 4xx other than 429: the tool can't give this output, so move to the
      next tool.
@@ -375,20 +385,25 @@ or `/company/`.
     10 s (the Monid gateway allows about 300 requests per 31 s) until status is in
     {COMPLETED, FAILED, BLOCKED, STOPPED, TIMED_OUT} or the tool timeout ends. The timeout counts
     from the POST. A 429 on a poll means wait `Retry-After` and keep polling (no new charge);
-    that wait is added to the timeout, so gateway 429s on polls never make a run "stuck".
+    that wait is added to the timeout, up to one more tool timeout in total. After that the call
+    is stuck (rule 7: the second try polls the same run), so the batch always ends.
     A failed poll is logged and polling goes on.
 11. **Idempotency.** Every POST sends header
     `idempotency-key: <run_id>:<request_key[:40]>:<attempt>` and `"tag": "<run_id>"` in the body,
     where `request_key` is the cache key of rule 3 (sha256 of provider + endpoint + canonical input).
     The same request in the same run always has the same key, and different requests never collide.
-    `attempt` changes on every "new key" retry: after an uncharged failure (rule 7), after a rate
-    limit (rule 8) and after a wallet resume (rule 9). A stuck call keeps its key.
-    A rerun with the same `--run-id` (after a crash or a stop) reuses ok replies from the raw cache
-    with no call. For every other request it reads this run's `requests.jsonl` and `replies.jsonl`
-    and goes on from the highest attempt already used: the SAME attempt if that call never ended or
-    was charged (Monid returns the stored run, no second charge), the NEXT attempt if its reply was a
-    rate limit, a wallet refusal or an uncharged failure. Tries already used still count (rule 7).
-    A reply Monid replays for a key whose cost is already booked in this process is booked at 0.
+    `attempt` is one counter per request, shared by all jobs. It changes on every "new key" retry:
+    after an uncharged failure (rule 7) and after an uncharged rate limit or BLOCKED reply that
+    came inside a run body (rules 8, 9). A stuck call and a gateway refusal keep their key.
+    A rerun with the same `--run-id` (after a crash or a stop) goes on where the run stopped:
+    `spent` is seeded from this run's `ledger.csv` (the cap covers the whole run, not the process),
+    ok replies come from the raw cache with no call, and for every other request the engine reads
+    this run's `requests.jsonl` and `replies.jsonl` and goes on from the highest attempt already
+    used: the SAME attempt if that call never ended (Monid returns the stored run, no second
+    charge), the NEXT attempt if its stored reply was an uncharged rate limit, BLOCKED run or
+    failure. A request whose reply was charged, that the tool can't answer, or that used both tries
+    is over: no call, the task moves to the next tool. A key is booked once: a replay of a key
+    whose cost (> 0) is already booked, in this process or in this run's ledger, is booked at 0.
 12. **Code lock.** `engine.py run` refuses to start unless
     `sha256(engine.py bytes + config.json bytes)` equals the hash in `APPROVED`.
     `engine.py approve` writes that hash. Only a person approves: agents run
@@ -397,10 +412,14 @@ or `/company/`.
     start if a live pid holds the lock, and removes the lock on exit (in a `finally`, also when
     the engine raises). The signal handlers are installed before the lock is taken. A PreToolUse
     hook in `.claude/settings.json` denies Edit/Write/NotebookEdit to `engine.py`, `config.json`,
-    `APPROVED` while `engine.lock` exists, and denies Bash commands that name one of those files
-    together with a write, delete or approve (`sed -i`, `>`, `>>`, `tee`, `mv`, `cp`, `rm`,
-    `truncate`, `git checkout/restore/stash`, `engine.py approve`, `open(..., 'w')`). Reading
-    stays allowed.
+    `APPROVED` while `engine.lock` exists. Bash is simple and strict while the lock exists: a
+    command that mentions engine (file or module), `config.json` or anything containing "approv"
+    (case-insensitive) is denied UNLESS the whole command is read-only: one command from the
+    allowlist (`cat`, `head`, `tail`, `grep`, `rg`, `wc`, `diff`, `sed -n`, `less`, `ls`,
+    `git diff`, `git log`, `git show`, `python3 -m unittest`), or a pipe of them, with no `-i`
+    and no redirection into one of the three files. A command that runs inline code
+    (`python -c`, `perl -e`/`-pi`, `sh -c`, a heredoc into an interpreter, `eval`,
+    `import engine`, `engine.cmd_`) is denied whatever it mentions.
 13. **Never stop mid-flight.** SIGINT/SIGTERM set a flag: no new batch, finish
     the batch in flight, write the files, release the lock, exit.
 14. **Progress.** After each batch, print one line: batch n, calls, ok/failed/
@@ -428,12 +447,14 @@ CLI:
 
 ## Output columns
 
-`buyers_final.csv`: run_id, then EVERY input column unchanged under its original header
+`buyers_final.csv`: eng_run_id, then EVERY input column unchanged under its original header
 (`Account`, `Domain`, `Industry`, `UK HQ city`, `Employees`, ...), then
-company_linkedin_url, company_linkedin_source, dm_rank (1-3), tier,
-tier_name, title_family, dm_full_name, dm_first_name, dm_last_name, dm_title,
+eng_company_linkedin_url, eng_company_linkedin_source, dm_rank (1-3), dm_tier,
+dm_tier_name, dm_title_family, dm_full_name, dm_first_name, dm_last_name, dm_title,
 dm_linkedin_url, dm_location, dm_headline, dm_summary, dm_found_by,
-profile_found_by, warm_path_count, notes. Rows are in input order, then dm_rank. A company with
+dm_profile_found_by, dm_warm_path_count, eng_notes. Every column the engine adds starts with
+`eng_` or `dm_`; if an input header has one of these exact names the run refuses to start and
+names it. Rows are in input order, then dm_rank. A company with
 no DM found still gets one row with blank DM fields and a note saying why (including
 `step N cap_reached` and `step N not finished`).
 

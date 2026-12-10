@@ -172,12 +172,13 @@ def linkedin_from_match(m):
     if kind == "pub":
         return "https://www.linkedin.com/pub/" + "/".join(parts[:4]).lower()
     seg = parts[0] if is_member_id(parts[0]) else parts[0].lower()
-    return "https://www.linkedin.com/%s/%s" % ("in" if kind == "in" else "company", seg)
+    return "https://www.linkedin.com/%s/%s" % (kind, seg)   # in, company, showcase or school: kept as it is
 
 
 def normalize_linkedin(url):
     """-> https://www.linkedin.com/in/<slug> (lowercase unless a member id), .../pub/<name>/<a>/<b>/<c>,
-    or .../company/<slug>; '' if it is not a LinkedIn person or company URL. A bare path (/in/x) is accepted."""
+    .../company/<slug>, .../showcase/<slug> or .../school/<slug>; '' if it is not a LinkedIn URL of these
+    kinds. A bare path (/in/x) is accepted. Only /company/ counts as a company page."""
     text = open_links(url).strip()
     if text.startswith("/"):
         text = "linkedin.com" + text
@@ -311,13 +312,13 @@ def load_raw_cache(state):
                     continue
                 if line.get("kind") == "outcome":
                     body = bodies.get(line.get("reply_line"))
-                    if is_rate_limited({"http_status": line.get("http_status"), "body": body}):
-                        continue                       # an old rate-limit reply is never reused, whatever it was called
                     if line.get("outcome") == "ok" and isinstance(body, dict):
                         rk = request_key(line.get("provider", ""), line.get("endpoint", ""), line.get("input"))
                         state["cache"][rk] = (body, "%s/replies.jsonl:%d" % (rid, line["reply_line"]))
                     continue
                 body = parse_json(line.get("response"))
+                if is_rate_limited({"http_status": line.get("http_status"), "body": body}):
+                    continue                           # a rate-limit reply is never data: not cached, not indexed
                 if isinstance(body, (dict, list)):
                     bodies[n] = body
                     index_people(state, body)
@@ -433,30 +434,48 @@ def base_headers():
 
 
 
-def load_prior_attempts(state):
-    """A rerun with the same --run-id: per request_key, the attempt to start from and the tries already used.
-    Keys are stable ({run_id}:{request_key[:40]}:{attempt}), so sending a key again makes Monid return the
-    stored run instead of charging again. We go on from the highest attempt in this run's requests.jsonl:
-    the SAME attempt if its call never ended (crash, stuck) or was charged; the NEXT attempt if its reply
-    was a rate limit, a wallet refusal or a failed run that was not charged (those would only be replayed)."""
-    prior, last = {}, {}
-    for line in read_lines(os.path.join(state["run_dir"], "requests.jsonl")):
-        rk, attempt = line.get("request_key"), key_attempt(line.get("idempotency_key"))
+def request_state(state, rk):
+    """The ONE record of a request (provider + endpoint + input) in this run, shared by every job that
+    needs it: which attempt its key carries, how many tries are used, whether it is over."""
+    return state["requests"].setdefault(rk, {"attempt": 1, "tries": 0, "final": False, "not_before": 0.0,
+                                             "run_id": None, "carry": 0})
+
+
+def load_prior_run(state):
+    """A rerun with the same --run-id goes on where the run stopped. Spent is seeded from this run's
+    ledger.csv, so the cap covers the whole run. Keys are stable, so per request we go on from the highest
+    attempt in requests.jsonl:
+      same attempt  the call never ended (crash, stuck) or a gateway refused it: Monid returns the stored run
+      next attempt  the stored reply is an uncharged rate limit / wallet refusal / failed run
+      final         the reply was charged, the tool can't give this output, or both tries are used"""
+    for row in read_lines(os.path.join(state["run_dir"], "requests.jsonl")):
+        rk, attempt = row.get("request_key"), key_attempt(row.get("idempotency_key"))
         if rk and attempt:
-            prior.setdefault(rk, {"attempt": 1, "tries": 0, "used_up": False})
-            prior[rk]["attempt"] = max(prior[rk]["attempt"], attempt)
-    for line in read_lines(os.path.join(state["run_dir"], "replies.jsonl")):
-        rk = line.get("request_key")
-        if line.get("kind") == "outcome" and rk in prior:
-            if line.get("outcome") not in ("rate_limited", "wallet"):
-                prior[rk]["tries"] += 1
-            last[(rk, key_attempt(line.get("idempotency_key")))] = line
-    for rk, p in prior.items():
-        end = last.get((rk, p["attempt"]), {})
-        if end.get("outcome") in ("rate_limited", "wallet") or (end.get("outcome") == "error" and not end.get("charged")):
-            p["attempt"] += 1
-            p["used_up"] = end.get("outcome") == "error" and p["tries"] >= CFG["max_tries"]
-    state["prior"] = prior
+            req = request_state(state, rk)
+            req["attempt"] = max(req["attempt"], attempt)
+    last = {}
+    for row in read_lines(os.path.join(state["run_dir"], "replies.jsonl")):
+        rk = row.get("request_key")
+        if row.get("kind") == "outcome" and rk in state["requests"]:
+            if row.get("outcome") not in ("rate_limited", "wallet"):
+                state["requests"][rk]["tries"] += 1
+            last[(rk, key_attempt(row.get("idempotency_key")))] = row
+    for rk, req in state["requests"].items():
+        end = last.get((rk, req["attempt"]), {})
+        outcome, refused = end.get("outcome"), end.get("outcome") in ("rate_limited", "wallet")
+        if outcome == "ok":
+            continue                                   # its reply is in the raw cache
+        req["final"] = bool(end.get("charged")) or outcome == "cant" or req["tries"] >= CFG["max_tries"]
+        if not req["final"] and (outcome == "error" or (refused and end.get("monid_run_id"))):
+            req["attempt"] += 1
+    ledger = os.path.join(state["run_dir"], "ledger.csv")
+    if os.path.isfile(ledger):
+        with open(ledger, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                cost = to_micro(float(r.get("cost_usd") or 0))
+                state["spent"] += cost
+                if cost > 0 and r.get("idempotency_key"):
+                    state["booked"].add(r["idempotency_key"])   # a replay of this key is not booked again
 
 
 def read_lines(path):
@@ -493,9 +512,11 @@ def log_raw(state, call, kind, status, headers, raw, error=""):
 
 def poll_run(state, call, res, deadline, wait):
     """Rule 10: GET /v1/runs/{runId} every 10 s until a final status or the tool timeout. Polls cost nothing.
-    The timeout counts from the POST; time spent waiting on a gateway 429 is added to it."""
+    The timeout counts from the POST; time spent waiting on a gateway 429 is added to it, up to one more
+    timeout in total. After that the call is stuck (second try: poll the same run)."""
     url = "%s/v1/runs/%s" % (CFG["api_base"], urllib.parse.quote(res["monid_run_id"], safe=""))
     timeout = CFG["tools"][call["tool"]]["timeout_s"]
+    extra = timeout                                    # all poll-429 waits together may add one timeout, no more
     while True:
         if wait:
             state["sleep"](wait)
@@ -511,7 +532,8 @@ def poll_run(state, call, res, deadline, wait):
         line, text = log_raw(state, call, "poll", status, headers, raw)
         if status == 429:                 # gateway rate limit: wait Retry-After and keep polling (no new charge)
             wait = seconds(header(headers, "Retry-After")) or CFG["poll_interval_s"]
-            deadline += wait              # this wait does not count toward the stuck timeout
+            deadline += min(wait, extra)  # this wait does not count toward the stuck timeout (up to the limit)
+            extra -= min(wait, extra)
             continue
         body = parse_json(text)
         if status == 200 and is_final(body):
@@ -570,7 +592,8 @@ def run_call(state, call):
         res["error"] = res["error"] or "classify: %r" % (e,)
     res["cost"], res["cost_source"] = 0, ""
     if res["outcome"] != "stuck":                      # stuck = no reply, so no receipt to read
-        fetch_receipt(state, call, res)
+        if res["outcome"] != "rate_limited":           # a rate-limited reply is refused work: no GET for it
+            fetch_receipt(state, call, res)
         res["cost"], res["cost_source"] = reply_cost(res, call["hold"], res["outcome"])
     append_line(state, "replies", {
         "ts": now_iso(), "run_id": state["run_id"], "kind": "outcome", "batch": call["batch"],
@@ -899,7 +922,7 @@ def output_list(body):
 
 def set_company_linkedin(company, url, source):
     url = normalize_linkedin(url)
-    if not url or "/company/" not in url:
+    if not url.startswith("https://www.linkedin.com/company/"):   # a school or showcase page is not the company
         return False
     company["linkedin_url"], company["linkedin_source"] = url, source
     return True
@@ -1130,12 +1153,14 @@ def urls_near_name(person, text):
     """Every linkedin.com/in/<slug> URL in a page. name_equal is True when a piece of the nearby text
     (link text, line, sentence part) IS the full name: exact normalized equality, never a substring."""
     text = open_links(text)                            # URL-decoded; DDG uddg= and Bing u= wrappers opened
-    want, n, results = norm_name(person["name"]), CFG["nearby_chars"], []
+    want, n, results = norm_name(person["name"].replace(".", " ")), CFG["nearby_chars"], []
+    seps = r"\n\r\[\]()|\u00b7\u2022,:;<>\"]|\s[-\u2013\u2014]\s"
     for m in LINKEDIN_RE.finditer(text):
         if not is_person_url(linkedin_from_match(m)):
             continue
         near = text[max(0, m.start() - n):m.end() + n]
-        pieces = re.split(r"[\n\r\[\]()|\u00b7\u2022,.:;<>\"]|\s[-\u2013\u2014]\s", near)
+        # pieces: once with "." as a separator (sentences), once with dots dropped ("J. R. Smith" = "J R Smith")
+        pieces = re.split("[." + seps, near) + re.split("[" + seps, near.replace(".", " "))
         results.append((any(norm_name(p) == want for p in pieces), m.group(0), near))
     return results
 
@@ -1413,32 +1438,35 @@ def end_step_3(state, dm, accepted):
 
 def new_job(state, item, step):
     job = {"seq": len(state["jobs"]), "item": item, "step": step, "stages": CFG["steps"][str(step)],
-           "pos": 0, "done": False, "raw_tried": False, "carry": 0, "real_ends": {}}
+           "pos": 0, "done": False, "raw_tried": False, "real_ends": {}, "input": None}
     reset_stage(state, job)
     state["jobs"].append(job)
     return job
 
 
 def settle_carry(state, job):
-    """A stuck call whose retry will not be sent (the job moved on, ended, or got its output from the
-    cache): its reserved hold is booked as spent, because the run may still be charged. Never left carried."""
-    if not job["carry"]:
+    """A stuck call whose second try will not be sent (the job moves on or ends): its reserved hold is
+    booked as spent, because the run may still be charged. Never left carried."""
+    if job["input"] is None or job["pos"] >= len(job["stages"]):
         return
-    hold, stage = job["carry"], job["stages"][min(job["pos"], len(job["stages"]) - 1)]
+    stage = job["stages"][job["pos"]]
+    tool = CFG["tools"][stage["tool"]]
+    req = request_state(state, request_key(tool["provider"], tool["endpoint"], job["input"]))
+    hold, req["carry"] = req["carry"], 0
+    if not hold:
+        return
     state["spent"] += hold
     state["carried"] -= hold
-    job["carry"] = 0
-    tool = CFG["tools"][stage["tool"]]
     state["ledger"].writerow([now_iso(), state["run_id"], state["batch_no"], job["item"]["id"] + "." + stage_key(stage),
-                              stage["tool"], tool["provider"], tool["endpoint"], "", job.get("monid_run_id") or "",
+                              stage["tool"], tool["provider"], tool["endpoint"], "", req["run_id"] or "",
                               "stuck_settled", "%.6f" % usd(hold), "%.6f" % usd(hold), "hold",
                               "%.6f" % usd(state["spent"])])
 
 
 def reset_stage(state, job):
-    """Fresh counters for the stage the job now stands on."""
+    """The job leaves its stage (next tool, or the step is over): settle a reserved hold, forget the input."""
     settle_carry(state, job)
-    job.update(attempt=1, tries=0, not_before=0.0, monid_run_id=None, input=None, resumed=None)
+    job["input"] = None
 
 
 def advance(state, job, real=True):
@@ -1447,8 +1475,8 @@ def advance(state, job, real=True):
     if real:
         sid = job["stages"][job["pos"]]["id"]
         job["real_ends"][sid] = job["real_ends"].get(sid, 0) + 1
-    job["pos"] += 1
     reset_stage(state, job)
+    job["pos"] += 1
     if job["pos"] >= len(job["stages"]):
         end_step(state, job, False)
 
@@ -1498,8 +1526,8 @@ def prepare_job(state, job):
                 break                                  # never jump into a fallback (2b): its precondition is not met
             other = tool_key(job["stages"][i]["tool"])
             if other not in state["blocked"] and other not in state["skipped"]:
-                job["pos"] = i
                 reset_stage(state, job)
+                job["pos"] = i
                 return "progress", None
         return "wait", None
     if job["input"] is None:
@@ -1514,24 +1542,20 @@ def prepare_job(state, job):
         state["cache_hits"] += 1
         apply_ok(state, job, body, ref)
         return "progress", None
-    if job["resumed"] != rk:                           # rerun with the same --run-id: go on where this request stopped
-        job["resumed"] = rk
-        prior = state["prior"].pop(rk, None)
-        if prior:
-            job.update(attempt=prior["attempt"], tries=prior["tries"])
-            if prior["used_up"]:
-                advance(state, job)                    # both tries were made and not charged: never a third
-                return "progress", None
+    req = request_state(state, rk)
+    if req["final"]:                                   # this request is over (charged, can't, or two tries used):
+        advance(state, job)                            # never sent again, by any job
+        return "progress", None
     if "wallet" in state["blocked"]:
         return "wait", None
-    if state["clock"]() < max(job["not_before"], state["paused_until"].get(key, 0.0)):
+    if state["clock"]() < max(req["not_before"], state["paused_until"].get(key, 0.0)):
         return "wait", None                            # stuck/error retry wait, or the tool's rate-limit break
     task_id = job["item"]["id"] + "." + stage_key(stage)
     return "call", {"job": job, "task_id": task_id, "item_id": job["item"]["id"], "step": job["step"],
                     "stage": stage_key(stage), "tool": stage["tool"], "tool_key": key,
                     "provider": tool["provider"], "endpoint": tool["endpoint"], "input": job["input"],
-                    "request_key": rk, "hold": to_micro(tool["hold"]), "monid_run_id": job["monid_run_id"],
-                    "idempotency_key": "%s:%s:%d" % (state["run_id"], rk[:40], job["attempt"])}
+                    "request_key": rk, "req": req, "hold": to_micro(tool["hold"]), "monid_run_id": req["run_id"],
+                    "idempotency_key": "%s:%s:%d" % (state["run_id"], rk[:40], req["attempt"])}
 
 
 def build_batch(state):
@@ -1553,14 +1577,15 @@ def build_batch(state):
             if call["request_key"] in keys:
                 continue                               # same request already in this batch: reuse its reply next round
             hold = call["hold"]
-            carried = state["carried"] - job["carry"]  # this job's own stuck hold is the hold of this retry
+            req = call["req"]
+            carried = state["carried"] - req["carry"]  # this request's own stuck hold is the hold of this retry
             if state["spent"] + hold > state["cap"]:
                 end_cap_reached(state, job)            # can never fit: mark cap_reached, no more calls for this item
                 moved = True
                 continue
             if state["spent"] + carried + held + hold > state["cap"]:
                 continue                               # spend cap: spent + carried + held_in_batch + hold <= cap
-            state["carried"], job["carry"] = carried, 0
+            state["carried"], call["carry"], req["carry"] = carried, req["carry"], 0
             held += hold
             keys.add(call["request_key"])
             chosen.add(job["seq"])
@@ -1586,78 +1611,99 @@ def send_batch(state, batch):
     return [f.result() for f in futures]
 
 
-def next_action(job, outcome, charged):
-    """THE ONE PAID CALL RULE, all of it. A request (one task on one tool) is made once. It may be made a
-    second time only if the first try got no reply (stuck) or was not charged. Never a third time.
-      rate_limit      a rate limit is not a try: wait, then send again with a new key
-      wallet          402 / BLOCKED is not a try: pause everything until a person decides
+def next_action(req, outcome, charged):
+    """THE ONE PAID CALL RULE, all of it. A request (provider + endpoint + input) is made once. It may be
+    made a second time only if the first try got no reply (stuck) or was not charged. Never a third time.
       parse           an ok reply is final: parse it, never call again
-      next_tool       charged, or the tool can't give this output, or two tries are used up
+      next_tool       charged (whatever the reply says: a charged reply is final), or the tool can't give
+                      this output, or two tries are used up
+      rate_limit      an UNCHARGED rate limit is not a try: wait, then send again
+      wallet          an UNCHARGED 402 / BLOCKED is not a try: pause everything until a person decides
       retry_same_key  no reply: 60 s later poll the runId, or re-POST the SAME key (Monid dedupes, one charge)
       retry_new_key   a failed, uncharged reply: 60 s later one more try with a NEW key"""
+    if outcome == "ok":
+        return "parse"
+    if charged:
+        return "next_tool"
     if outcome == "rate_limited":
         return "rate_limit"
     if outcome == "wallet":
         return "wallet"
-    if outcome == "ok":
-        return "parse"
-    if charged or outcome == "cant" or job["tries"] >= CFG["max_tries"]:
+    if outcome == "cant" or req["tries"] >= CFG["max_tries"]:
         return "next_tool"
     return "retry_same_key" if outcome == "stuck" else "retry_new_key"
 
 
+def pause_tool(state, call, retry_after):
+    """Rule 8: the tool rests for Retry-After + 60 s; more than 5 minutes needs a person's decision."""
+    key = call["tool_key"]
+    if retry_after is not None and retry_after > CFG["rate_limit_decision_over_s"]:
+        need_decision(state, key, call["tool"], retry_after)
+        return
+    wait = (CFG["rate_limit_default_s"] if retry_after is None else retry_after) + CFG["rate_limit_extra_s"]
+    state["paused_until"][key] = max(state["paused_until"].get(key, 0.0), state["clock"]() + wait)
+
+
+def send_again(state, call, res):
+    """After an uncharged rate limit or wallet refusal. A refusal with no runId (gateway 429, 402) stored
+    nothing under the key: send the SAME key again, and keep a stuck try's hold reserved (if that try did
+    run, Monid returns it). A refusal inside a run body is stored under the key: only a NEW key gets past it."""
+    req = call["req"]
+    if isinstance(res["body"], dict) and res["body"].get("runId"):
+        req["attempt"] += 1
+        req["run_id"] = None
+    else:
+        req["carry"] = call["carry"]
+        state["carried"] += call["carry"]
+
+
 def process_result(state, call, res, counts):
     """Settle the cost, then do what next_action says (rules 5, 7, 8, 9)."""
-    job, hold, outcome = call["job"], call["hold"], res["outcome"]
+    job, req, hold, outcome, key = call["job"], call["req"], call["hold"], res["outcome"], call["idempotency_key"]
     now = state["clock"]()
     ref = "%s/replies.jsonl:%s" % (state["run_id"], res["line"])
     counts[outcome] = counts.get(outcome, 0) + 1
     if outcome not in ("rate_limited", "wallet"):
-        job["tries"] += 1
+        req["tries"] += 1
     if outcome == "stuck":                             # no reply, so no receipt
-        action = next_action(job, outcome, False)
+        action = next_action(req, outcome, False)
         cost, source = (0, "hold_carried") if action == "retry_same_key" else (hold, "hold")
-        if action == "retry_same_key":                 # same run, same key: keep the hold until it is final
-            job["carry"] = hold
-            state["carried"] += hold
     else:
         cost, source = res["cost"], res["cost_source"]  # from a real receipt (run_call read it)
-        action = next_action(job, outcome, cost > 0)
-        if call["idempotency_key"] in state["booked"]:
-            cost, source = 0, "replay"                 # Monid replayed a stored reply: its cost is already booked
-        state["booked"].add(call["idempotency_key"])
+        action = next_action(req, outcome, cost > 0)
+    if cost > 0 and key in state["booked"]:
+        cost, source = 0, "replay"                     # Monid replayed a stored reply: its cost is already booked
+    elif cost > 0:
+        state["booked"].add(key)
     state["spent"] += cost
     state["ledger"].writerow([now_iso(), state["run_id"], call["batch"], call["task_id"], call["tool"],
-                              call["provider"], call["endpoint"], call["idempotency_key"],
+                              call["provider"], call["endpoint"], key,
                               res["monid_run_id"] or "", outcome, "%.6f" % usd(hold), "%.6f" % usd(cost), source,
                               "%.6f" % usd(state["spent"])])
     if isinstance(res["body"], (dict, list)) and outcome != "rate_limited":
         index_people(state, res["body"])               # rule 4: every reply feeds the people index
+    if outcome == "rate_limited":
+        pause_tool(state, call, res["retry_after"])    # the tool rests, whatever happens to this request
 
     if action == "parse":
         state["cache"][call["request_key"]] = (res["body"], ref)
         apply_ok(state, job, res["body"], ref)
     elif action == "next_tool":
+        req["final"] = True                            # no job ever sends this request again
         advance(state, job)
-    elif action == "retry_same_key":
-        job["monid_run_id"] = res["monid_run_id"]
-        job["not_before"] = now + CFG["retry_wait_s"]
+    elif action == "retry_same_key":                   # same run, same key: keep the hold until it is final
+        req["run_id"] = res["monid_run_id"]
+        req["not_before"] = now + CFG["retry_wait_s"]
+        req["carry"] = hold
+        state["carried"] += hold
     elif action == "retry_new_key":
-        job["attempt"] += 1
-        job["monid_run_id"] = None
-        job["not_before"] = now + CFG["retry_wait_s"]
+        req["attempt"] += 1
+        req["run_id"] = None
+        req["not_before"] = now + CFG["retry_wait_s"]
     elif action == "rate_limit":                       # the task stays on this tool and runs after the break
-        job["attempt"] += 1                            # NEW key: the same key would replay the stored 429 forever
-        job["monid_run_id"] = None
-        retry_after = res["retry_after"]
-        if retry_after is not None and retry_after > CFG["rate_limit_decision_over_s"]:
-            need_decision(state, call["tool_key"], call["tool"], retry_after)
-        else:
-            wait = (CFG["rate_limit_default_s"] if retry_after is None else retry_after) + CFG["rate_limit_extra_s"]
-            state["paused_until"][call["tool_key"]] = max(state["paused_until"].get(call["tool_key"], 0.0), now + wait)
+        send_again(state, call, res)
     elif action == "wallet":                           # 402 / BLOCKED: pause ALL new calls until a person decides
-        job["attempt"] += 1                            # NEW key for the try after "resume"
-        job["monid_run_id"] = None
+        send_again(state, call, res)
         need_decision(state, "wallet", "wallet", None)
 
 
@@ -1731,28 +1777,29 @@ def company_dms(company):
 
 def write_outputs(state):
     """buyers_final.csv and warm_paths.csv, rewritten after every batch and at the end.
-    Rows are in input order, then dm_rank. Every input column is carried through unchanged."""
+    Rows are in input order, then dm_rank. Every input column is carried through unchanged; every column
+    the engine adds starts with eng_ or dm_, so it can never overwrite an input column."""
     buyers, warm = [], []
     for c in state["companies"]:
-        base = dict(c["row"], run_id=state["run_id"], company_linkedin_url=c["linkedin_url"],
-                    company_linkedin_source=c["linkedin_source"])
+        base = dict(c["row"], eng_run_id=state["run_id"], eng_company_linkedin_url=c["linkedin_url"],
+                    eng_company_linkedin_source=c["linkedin_source"])
         dms, extra_notes = company_dms(c)
         notes = c["notes"] + extra_notes
         if c["step1"] == "pending":
             notes = notes + ["step 1 not finished"]
         if not dms:
-            buyers.append(dict(base, notes="; ".join(notes or ["no decision maker found"])))
+            buyers.append(dict(base, eng_notes="; ".join(notes or ["no decision maker found"])))
         for dm in dms:
             dm_notes = notes + dm["notes"]
             if dm["step3"] == "pending":
                 dm_notes = dm_notes + ["step 3 not finished"]
             buyers.append(dict(
-                base, dm_rank=dm["rank"], tier=dm["tier"], tier_name=CFG["tier_names"][str(dm["tier"])],
-                title_family=dm["family"], dm_full_name=dm["full_name"], dm_first_name=dm["first_name"],
+                base, dm_rank=dm["rank"], dm_tier=dm["tier"], dm_tier_name=CFG["tier_names"][str(dm["tier"])],
+                dm_title_family=dm["family"], dm_full_name=dm["full_name"], dm_first_name=dm["first_name"],
                 dm_last_name=dm["last_name"], dm_title=dm["title"], dm_linkedin_url=dm["linkedin_url"],
                 dm_location=dm["location"], dm_headline=dm["headline"], dm_summary=dm["summary"],
-                dm_found_by=dm["found_by"], profile_found_by=dm["profile_found_by"],
-                warm_path_count=len(dm["warm"]), notes="; ".join(dm_notes)))
+                dm_found_by=dm["found_by"], dm_profile_found_by=dm["profile_found_by"],
+                dm_warm_path_count=len(dm["warm"]), eng_notes="; ".join(dm_notes)))
             for row in dm["warm"]:
                 person = row["person"]
                 if row["link"]:
@@ -1773,7 +1820,7 @@ def write_outputs(state):
                     "item_title": row["title"], "item_date": row["date"],
                     "item_publisher_or_issuer": row["publisher"], "item_description": row["description"],
                     "item_url": row["url"], "item_extra": row["extra"], "evidence": row["evidence"]})
-    columns = ["run_id"] + state["input_columns"] + CFG["buyers_columns"]
+    columns = CFG["buyers_columns"][:1] + state["input_columns"] + CFG["buyers_columns"][1:]
     write_csv(os.path.join(state["run_dir"], "buyers_final.csv"), columns, buyers)
     write_csv(os.path.join(state["run_dir"], "warm_paths.csv"), CFG["warm_columns"], warm)
     return len(buyers), len(warm)
@@ -1843,6 +1890,11 @@ def read_companies(path, limit=None):
     return rows[:limit] if limit else rows
 
 
+def colliding_columns(rows):
+    """Input headers that are also engine column names of buyers_final.csv (the run refuses to start)."""
+    return sorted({k for row in rows for k in row if k in CFG["buyers_columns"]})
+
+
 def company_name_of(row):
     return next((str(row[k]).strip() for k in CFG["name_columns"] if str(row.get(k) or "").strip()), "")
 
@@ -1868,6 +1920,8 @@ def run_engine(rows, cap_usd, minutes, run_id, runs_dir=None, transport_fn=None,
     runs_dir = runs_dir or RUNS_DIR
     run_dir = os.path.join(runs_dir, run_id)
     os.makedirs(os.path.join(run_dir, "decisions"), exist_ok=True)
+    if colliding_columns(rows):
+        raise ValueError("input column(s) named like engine columns: %s" % ", ".join(colliding_columns(rows)))
     input_columns = []
     for row in rows:
         input_columns += [k for k in row if k not in input_columns]
@@ -1876,11 +1930,11 @@ def run_engine(rows, cap_usd, minutes, run_id, runs_dir=None, transport_fn=None,
              "stop": stop or threading.Event(), "started": clock(), "deadline": clock() + minutes * 60.0,
              "cap": to_micro(cap_usd), "spent": 0, "carried": 0, "input_columns": input_columns,
              "jobs": [], "companies": [], "persons": {}, "cache": {}, "people_index": {},
-             "paused_until": {}, "blocked": {}, "skipped": set(), "parse_errors": [], "booked": set(),
+             "paused_until": {}, "blocked": {}, "skipped": set(), "parse_errors": [], "booked": set(), "requests": {},
              "batch_no": 0, "total_calls": 0, "cache_hits": 0,
              "file_lock": threading.Lock(), "files": {}, "line_no": {}}
     load_raw_cache(state)                              # rule 3 + 4: before the raw files of this run are opened
-    load_prior_attempts(state)                         # rule 11: a rerun goes on from the attempts already used
+    load_prior_run(state)                              # rule 11: a rerun goes on from the attempts and spend so far
     for name in ("requests", "replies"):
         state["files"][name], state["line_no"][name] = open_append(os.path.join(run_dir, name + ".jsonl"))
     ledger_path = os.path.join(run_dir, "ledger.csv")
@@ -1926,7 +1980,7 @@ def run_engine(rows, cap_usd, minutes, run_id, runs_dir=None, transport_fn=None,
             else "done"
         summary = dict(status_of(state, {}, 0), end_reason=reason, companies=len(state["companies"]),
                        buyer_rows=n_buyers, warm_path_rows=n_warm, open_jobs=len(open_jobs),
-                       carried_holds=sum(1 for j in state["jobs"] if j["carry"]))
+                       carried_holds=sum(1 for r in state["requests"].values() if r["carry"]))
         write_json(os.path.join(run_dir, "summary.json"), summary)
         write_json(os.path.join(run_dir, "status.json"), summary)
         ledger_file.close()
@@ -1996,6 +2050,10 @@ def cmd_run(args):
               "A person must approve this code first (python3 engine.py approve).")
         return 2
     rows = read_companies(args.input, args.limit)
+    if colliding_columns(rows):
+        print("REFUSED: input column(s) named like engine columns: %s. Rename them in the input file."
+              % ", ".join(colliding_columns(rows)))
+        return 2
     run_id = args.run_id or time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", run_id):
         print("REFUSED: --run-id may only hold letters, digits, '.', '_' and '-'.")
