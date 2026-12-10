@@ -234,13 +234,21 @@ class EngineCase(unittest.TestCase):
         engine.HANDLERS.update(self._handlers)
         self.tmp.cleanup()
 
-    def run_engine(self, rows, cap=5.0, minutes=600, run_id="t1", stop=None):
+    def run_engine(self, rows, cap=5.0, minutes=600, run_id="t1", stop=None, gateway_ok=True):
+        if gateway_ok:      # a standing answer to the gateway-429 pause, so other tests are not held by it
+            self.gateway_decision({"action": "resume", "dont_ask_again": True}, run_id)
         try:
             return engine.run_engine(rows, cap, minutes, run_id, runs_dir=self.runs_dir,
                                      transport_fn=self.fake.transport, clock=self.clock.now,
                                      sleep=self.clock.sleep, stop=stop, out=self.out.append)
         finally:
             self.alias_keys(run_id)
+
+    def gateway_decision(self, decision, run_id="t1"):
+        folder = os.path.join(self.runs_dir, run_id, "decisions")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "gateway_rate_limit.json"), "w") as f:
+            json.dump(decision, f)
 
     def alias_keys(self, run_id):
         """Check every real key is {run_id}:{request_key[:40]}:{attempt}, then rename posts to K(task, attempt)."""
@@ -1247,7 +1255,7 @@ class EndToEndTests(EngineCase):
         run_id = line["monid_run_id"]
         polls = [g for g in self.fake.gets if g["run_id"] == run_id]
         self.assertEqual(len(polls), 2)                              # RUNNING, then COMPLETED
-        self.assertEqual(polls[1]["t"] - polls[0]["t"], CFG["poll_interval_s"])
+        self.assertGreaterEqual(polls[1]["t"] - polls[0]["t"], CFG["poll_interval_s"])   # other threads share the fake clock
         self.assertEqual(len([k for k in self.fake.keys_for(APIFY, BY_NAME) if k == K("c0001.d1.3a")]), 1)
         self.assertEqual(CFG["poll_interval_s"], 10)
         # the initial 202 body and every poll are raw lines of kind "poll"
@@ -2605,6 +2613,139 @@ class Round3Tests(EngineCase):
         self.assertEqual(near("Jane Roe", "Great post. Jane Roe (https://linkedin.com/in/jane-roe)"), [True])
         self.assertEqual(near("Jane Roe", "Mary Jane Roe (https://linkedin.com/in/jane-roe)"), [False])
         self.assertEqual(near("R. Smith", "J. R. Smith (https://linkedin.com/in/jr-smith-1)"), [False])
+
+
+
+# ------------------------------------------------------------------ gateway 429 pause
+
+class GatewayPauseTests(EngineCase):
+    def flood(self, limit=3):
+        """Resolve: the first batch gets gateway 429s for every call over `limit`; later batches are fine."""
+        n = {"calls": 0}
+
+        def route(payload, key):
+            n["calls"] += 1
+            if limit < n["calls"] <= 10:
+                return error(429, "RATE_LIMITED", {"Retry-After": "5", "Ratelimit-Limit": "300", "Ratelimit-Reset": "17"})
+            x = payload["input"]["body"]["domain"][2]
+            return ok(self.fake, OB, RESOLVE, resolve_out("Northwind Grocers " + x.upper(), "ng%s.example" % x,
+                                                          "northwind-grocers-" + x))
+
+        rows = self.distinct_companies("abcdefghij")
+        self.fake.on(OB, RESOLVE, route)
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}))
+        self.fake.on("anyapi", "/linkedin.search_leads", lambda p, k: ok(
+            self.fake, "anyapi", "/linkedin.search_leads", {"data": {"items": []}}))
+        return rows
+
+    def decide_after(self, sleeps, decision, seen):
+        def on_sleep():
+            seen["sleeps"] = seen.get("sleeps", 0) + 1
+            if seen["sleeps"] == sleeps:
+                seen["posts_while_waiting"] = len(self.fake.posts)
+                seen["needs"] = json.load(open(self.path("needs_decision.json")))
+                self.gateway_decision(decision)
+        self.clock.on_sleep = on_sleep
+
+    def batch_sizes(self):
+        sizes = {}
+        for r in self.lines("requests.jsonl"):
+            sizes[r["batch"]] = sizes.get(r["batch"], 0) + 1
+        return [sizes[b] for b in sorted(sizes)]
+
+    def test_pause_fires_and_no_batch_is_sent_while_waiting_then_resume(self):
+        rows, seen = self.flood(), {}
+        self.decide_after(40, {"action": "resume"}, seen)           # 40 looks of 5 s: 200 s without an answer
+        state = self.run_engine(rows, cap=5.0, gateway_ok=False)
+        self.assertEqual(seen["posts_while_waiting"], 10)            # only the first batch; nothing sent while waiting
+        needs = seen["needs"]
+        self.assertEqual((needs["tool"], needs["batch"], needs["calls_sent"], needs["gateway_429s"]),
+                         ("gateway_rate_limit", 1, 10, 7))
+        self.assertEqual((needs["ratelimit_limit"], needs["ratelimit_reset"]), (["300"], ["17"]))
+        self.assertEqual(len([o for o in self.out if o.startswith("NEEDS_DECISION tool=gateway_rate_limit")]), 1)
+        self.assertEqual(state["max_in_flight"], 600)                # plain resume: the same max_in_flight
+        self.assertEqual([c["step1"] for c in state["companies"]], ["ok"] * 10)      # the run went on and finished
+        self.assertEqual(sum(1 for j in state["jobs"] if not j["done"]), 0)
+        applied = [f for f in os.listdir(os.path.join(self.runs_dir, "t1", "decisions")) if ".applied-" in f]
+        self.assertEqual(len(applied), 1)                            # renamed like the other decisions
+
+    def test_resume_with_60_caps_the_next_batches_at_60(self):
+        rows = self.distinct_companies([chr(97 + i) + chr(97 + j) for i in range(8) for j in range(25)])   # 200
+        n = {"calls": 0}
+
+        def route(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:
+                return error(429, "RATE_LIMITED", {"Retry-After": "5"})
+            return ok(self.fake, OB, RESOLVE, NOT_FOUND)
+
+        self.fake.on(OB, RESOLVE, route)
+        self.decide_after(1, {"action": "resume", "max_in_flight": 60}, {})
+        state = self.run_engine(rows, cap=0.0, minutes=30, gateway_ok=False)
+        sizes = self.batch_sizes()
+        self.assertEqual(sizes[0], 200)                              # before the decision: up to 600
+        self.assertEqual(max(sizes[1:]), 60)                         # from the next batch on: 60
+        with open(self.path("status.json")) as f:
+            self.assertEqual(json.load(f)["max_in_flight"], 60)
+        self.assertEqual(state["max_in_flight"], 60)
+        self.assertEqual(CFG["max_in_flight"], 600)                  # the config value is untouched
+
+    def test_invalid_decisions_keep_waiting(self):
+        rows, seen = self.flood(), {}
+        self.decide_after(1, {"action": "resume", "max_in_flight": 601}, seen)
+        state = self.run_engine(rows, cap=5.0, minutes=10, gateway_ok=False)
+        self.assertEqual(len(self.fake.posts), 10)
+        self.assertIsNotNone(state["gateway_wait"])
+
+    def test_pause_fires_again_unless_dont_ask_again(self):
+        def run(decision):
+            n = {"calls": 0}
+
+            def route(payload, key):
+                n["calls"] += 1
+                if n["calls"] in (1, 12):                            # a gateway 429 in the first and in a later batch
+                    return error(429, "RATE_LIMITED", {"Retry-After": "5"})
+                return ok(self.fake, OB, RESOLVE, NOT_FOUND)
+
+            self.fake.on(OB, RESOLVE, route)
+            self.out.clear()
+
+            def on_sleep():                                          # answer every question the same way
+                if os.path.exists(self.path("needs_decision.json", decision["id"])):
+                    self.gateway_decision(decision["answer"], decision["id"])
+            self.clock.on_sleep = on_sleep
+            rows = [dict(ROW_A, Account="Co %d" % i, Domain="%s%d.example" % (decision["id"], i)) for i in range(10)]
+            self.run_engine(rows, cap=0.0, minutes=60, run_id=decision["id"], gateway_ok=False)
+            return len([o for o in self.out if o.startswith("NEEDS_DECISION tool=gateway_rate_limit")])
+
+        self.assertEqual(run({"id": "ask", "answer": {"action": "resume"}}), 2)
+        self.assertEqual(run({"id": "quiet", "answer": {"action": "resume", "dont_ask_again": True}}), 1)
+
+    def test_bell_during_the_wait_ends_cleanly(self):
+        rows = self.flood()
+        state = self.run_engine(rows, cap=5.0, minutes=10, gateway_ok=False)   # nobody answers
+        self.assertEqual(len(self.fake.posts), 10)                   # no batch after the one with the 429s
+        with open(self.path("summary.json")) as f:
+            summary = json.load(f)
+        self.assertEqual(summary["end_reason"], "time bell")
+        self.assertIn("gateway_rate_limit", summary["needs_decision"])
+        header, buyers = self.table("buyers_final.csv")
+        self.assertEqual(len(buyers), 10)                            # the files are written
+        self.assertLess(self.clock.now() - state["started"], 10 * 60 + 2 * CFG["idle_poll_s"])
+
+    def test_sigint_during_the_wait_ends_cleanly(self):
+        rows, stop = self.flood(), threading.Event()
+        n = {"sleeps": 0}
+
+        def on_sleep():
+            n["sleeps"] += 1
+            if n["sleeps"] == 3:
+                stop.set()
+        self.clock.on_sleep = on_sleep
+        self.run_engine(rows, cap=5.0, minutes=600, stop=stop, gateway_ok=False)
+        with open(self.path("summary.json")) as f:
+            self.assertEqual(json.load(f)["end_reason"], "signal")
+        self.assertEqual(len(self.fake.posts), 10)
 
 
 if __name__ == "__main__":

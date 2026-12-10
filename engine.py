@@ -1572,7 +1572,7 @@ def build_batch(state):
             while kind == "progress" and not job["done"]:
                 kind, call = prepare_job(state, job)
                 moved = moved or kind == "progress"
-            if job["done"] or kind != "call" or len(batch) >= CFG["max_in_flight"]:
+            if job["done"] or kind != "call" or len(batch) >= state["max_in_flight"]:
                 continue
             if call["request_key"] in keys:
                 continue                               # same request already in this batch: reuse its reply next round
@@ -1725,6 +1725,54 @@ def need_decision(state, key, tool_name, retry_after):
                     "" if key == "wallet" else " or {\"action\": \"skip\"}"))
 
 
+def gateway_check(state, batch, results):
+    """Rule 8: any Monid GATEWAY 429 in the batch (Error body, no runId) -> no new batch until a person decides."""
+    hits = [r for r in results if r["http_status"] == 429
+            and not (isinstance(r["body"], dict) and r["body"].get("runId"))]
+    if not hits or state["gateway_dont_ask"]:
+        return
+    seen = lambda name: sorted({str(header(r["headers"], name)) for r in hits if header(r["headers"], name) is not None})
+    path = os.path.join(state["run_dir"], "decisions", "gateway_rate_limit.json")
+    state["gateway_wait"] = {
+        "tool": "gateway_rate_limit", "batch": state["batch_no"], "calls_sent": len(batch),
+        "gateway_429s": len(hits), "ratelimit_limit": seen("Ratelimit-Limit"),
+        "ratelimit_reset": seen("Ratelimit-Reset"), "max_in_flight": state["max_in_flight"], "time": now_iso(),
+        "decision_file": os.path.join("decisions", "gateway_rate_limit.json"),
+        "actions": ["resume", "resume + max_in_flight 1..%d" % CFG["max_in_flight"], "dont_ask_again"]}
+    write_json(os.path.join(state["run_dir"], "needs_decision.json"), state["gateway_wait"])
+    state["out"]("NEEDS_DECISION tool=gateway_rate_limit batch=%d calls_sent=%d gateway_429s=%d write %s with "
+                 "{\"action\": \"resume\"} (optional: \"max_in_flight\": N, \"dont_ask_again\": true)"
+                 % (state["batch_no"], len(batch), len(hits), path))
+
+
+def read_gateway_decision(state):
+    """decisions/gateway_rate_limit.json: {"action": "resume"[, "max_in_flight": 1..600][, "dont_ask_again": true]}.
+    -> True when the wait is over."""
+    path = os.path.join(state["run_dir"], "decisions", "gateway_rate_limit.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            decision = json.load(f)
+    except (ValueError, OSError):
+        return False
+    n = decision.get("max_in_flight") if isinstance(decision, dict) else None
+    if not isinstance(decision, dict) or decision.get("action") != "resume" or \
+            (n is not None and not (isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= CFG["max_in_flight"])):
+        return False                                   # not a valid decision: keep waiting
+    if n is not None:
+        state["max_in_flight"] = n                     # from the next batch on
+    state["gateway_dont_ask"] = decision.get("dont_ask_again") is True
+    state["gateway_wait"] = None
+    os.replace(path, path + ".applied-%d" % int(time.time()))   # a decision is used once
+    state["out"]("DECISION gateway_rate_limit resume max_in_flight=%d" % state["max_in_flight"])
+    needs = os.path.join(state["run_dir"], "needs_decision.json")
+    pending = list(state["blocked"].values())          # the question is answered: put back what is still open
+    if pending:
+        write_json(needs, dict(pending[-1], pending=pending))
+    elif os.path.isfile(needs):
+        os.remove(needs)
+    return True
+
+
 def read_decisions(state):
     """runs/<run_id>/decisions/<provider>__<endpoint-slug>.json (or wallet.json): resume | skip."""
     for key in list(state["blocked"]):
@@ -1840,7 +1888,9 @@ def status_of(state, counts, calls):
             "spent_usd": usd(state["spent"]), "carried_holds_usd": usd(state["carried"]),
             "cap_usd": usd(state["cap"]), "elapsed_s": round(state["clock"]() - state["started"]),
             "steps": step_states(state), "paused_until": state["paused_until"],
-            "needs_decision": list(state["blocked"]), "skipped_tools": sorted(state["skipped"]),
+            "max_in_flight": state["max_in_flight"],
+            "needs_decision": list(state["blocked"]) + (["gateway_rate_limit"] if state["gateway_wait"] else []),
+            "skipped_tools": sorted(state["skipped"]),
             "parse_errors": state["parse_errors"][-20:]}
 
 
@@ -1931,6 +1981,7 @@ def run_engine(rows, cap_usd, minutes, run_id, runs_dir=None, transport_fn=None,
              "cap": to_micro(cap_usd), "spent": 0, "carried": 0, "input_columns": input_columns,
              "jobs": [], "companies": [], "persons": {}, "cache": {}, "people_index": {},
              "paused_until": {}, "blocked": {}, "skipped": set(), "parse_errors": [], "booked": set(), "requests": {},
+             "max_in_flight": CFG["max_in_flight"], "gateway_wait": None, "gateway_dont_ask": False,
              "batch_no": 0, "total_calls": 0, "cache_hits": 0,
              "file_lock": threading.Lock(), "files": {}, "line_no": {}}
     load_raw_cache(state)                              # rule 3 + 4: before the raw files of this run are opened
@@ -1958,6 +2009,9 @@ def run_engine(rows, cap_usd, minutes, run_id, runs_dir=None, transport_fn=None,
     try:
         while not stopping():
             read_decisions(state)
+            if state["gateway_wait"] and not read_gateway_decision(state):
+                state["sleep"](CFG["idle_poll_s"])     # gateway 429: no new batch until a person decides
+                continue
             batch = build_batch(state)
             if not batch:
                 if all(j["done"] for j in state["jobs"]):
@@ -1969,6 +2023,7 @@ def run_engine(rows, cap_usd, minutes, run_id, runs_dir=None, transport_fn=None,
             counts = {}
             for call, res in zip(batch, results):
                 process_result(state, call, res, counts)
+            gateway_check(state, batch, results)
             sync_ledger()
             write_outputs(state)                       # final files after every batch
             report_batch(state, counts, len(batch))

@@ -366,6 +366,8 @@ or `/company/`.
    `runs/<run_id>/decisions/<provider>__<endpoint-slug>.json`, with
    `{"action": "resume"}` or `{"action": "skip"}` (skip = treat the tool as failed
    for this run).
+   Gateway pause: if any call of a batch gets a Monid GATEWAY 429 (Error body, no `runId`), no new batch starts after it. `needs_decision.json` (tool `gateway_rate_limit`, batch, calls sent, gateway 429 count, `Ratelimit-Limit`/`Ratelimit-Reset` seen) is written, a line starting `NEEDS_DECISION tool=gateway_rate_limit` is printed, and the engine checks every 5 s for `decisions/gateway_rate_limit.json`:
+   `{"action":"resume"}`, optionally with `"max_in_flight": N` (1..600, used from the next batch on, shown in `status.json`) and `"dont_ask_again": true` (later gateway 429s do not pause again). The bell and SIGINT still end the run while it waits.
 9. **Other errors.**
    - 402, `WALLET_INSUFFICIENT_FUNDS` or `status == BLOCKED` (a workspace budget / wallet
      control refused the run): pause ALL new calls, write needs_decision (tool `wallet`), keep
