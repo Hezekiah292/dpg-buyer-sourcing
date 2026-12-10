@@ -11,6 +11,7 @@
   "idle_poll_s": 5,
   "rate_limit_keys": ["retryAfter", "retryAfterSeconds", "retry_after"],
   "rate_limit_text_regex": "(?i)rate.?limit|too many requests|quota exceeded|throttl",
+  "not_charged_statuses": ["FAILED", "TIMED_OUT", "STOPPED", "BLOCKED"],
   "final_statuses": ["COMPLETED", "FAILED", "BLOCKED", "STOPPED", "TIMED_OUT"],
 
   "tools": {

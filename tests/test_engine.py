@@ -95,7 +95,8 @@ class FakeMonid:
                 run_id = url.rsplit("/", 1)[1]
                 with self.lock:
                     self.gets.append({"run_id": run_id, "t": self.clock.now()})
-                    steps = self.runs[run_id]
+                    stored = [r for r in self.store.values() if r[2].get("runId") == run_id]
+                    steps = self.runs.get(run_id) or [(200, {}, r[2]) for r in stored] or [error(404, "NOT_FOUND")]
                     status, hdrs, obj = steps.pop(0) if len(steps) > 1 else steps[0]
             return status, hdrs, json.dumps(obj).encode("utf-8")
         finally:
@@ -120,8 +121,10 @@ def run_body(fake, provider, endpoint, output, micro=0, status="COMPLETED", prov
 
 
 def K(task_id, attempt=1, run_id="t1"):
-    """The idempotency key of a task attempt (tests run with the start nonce "n")."""
-    return "%s:n:%s:%d" % (run_id, task_id, attempt)
+    """A readable alias for the idempotency key of a task attempt. The real key is
+    {run_id}:{request_key[:40]}:{attempt}; EngineCase.run_engine checks that and then renames every key the
+    fake saw to this alias (via requests.jsonl), so tests can say which task and which attempt was sent."""
+    return "%s:%s:%d" % (run_id, task_id, attempt)
 
 
 def ok(fake, provider, endpoint, output, micro=0):
@@ -231,9 +234,24 @@ class EngineCase(unittest.TestCase):
         self.tmp.cleanup()
 
     def run_engine(self, rows, cap=5.0, minutes=600, run_id="t1", stop=None):
-        return engine.run_engine(rows, cap, minutes, run_id, runs_dir=self.runs_dir,
-                                 transport_fn=self.fake.transport, clock=self.clock.now,
-                                 sleep=self.clock.sleep, stop=stop, out=self.out.append, nonce="n")
+        try:
+            return engine.run_engine(rows, cap, minutes, run_id, runs_dir=self.runs_dir,
+                                     transport_fn=self.fake.transport, clock=self.clock.now,
+                                     sleep=self.clock.sleep, stop=stop, out=self.out.append)
+        finally:
+            self.alias_keys(run_id)
+
+    def alias_keys(self, run_id):
+        """Check every real key is {run_id}:{request_key[:40]}:{attempt}, then rename posts to K(task, attempt)."""
+        alias = {}
+        for r in self.lines("requests.jsonl", run_id) if os.path.isfile(self.path("requests.jsonl", run_id)) else []:
+            rk = engine.request_key(r["provider"], r["endpoint"], r["input"])
+            attempt = r["idempotency_key"].rsplit(":", 1)[1]
+            self.assertEqual(r["idempotency_key"], "%s:%s:%s" % (run_id, rk[:40], attempt))
+            alias.setdefault(r["idempotency_key"], K(r["task_id"], int(attempt), run_id))
+        for p in self.fake.posts:
+            p.setdefault("real_key", p["key"])
+            p["key"] = alias.get(p["real_key"], p["key"])
 
     def path(self, name, run_id="t1"):
         return os.path.join(self.runs_dir, run_id, name)
@@ -410,7 +428,9 @@ class CostAndOutcomeTests(unittest.TestCase):
         self.assertEqual(engine.reply_cost(self.res(200, {"runId": "r", "status": "COMPLETED"}), 24000),
                          (24000, "hold"))                                   # no receipt: the hold, conservative
         self.assertEqual(engine.reply_cost(self.res(503, {"code": 503}), 24000), (0, "no_run"))   # Error, no runId
-        self.assertEqual(engine.reply_cost(self.res(500, {"runId": "r", "status": "FAILED"}), 24000), (24000, "hold"))
+        self.assertEqual(engine.reply_cost(self.res(500, {"runId": "r", "status": "FAILED"}), 24000), (0, "no_charge"))
+        self.assertEqual(engine.reply_cost(dict(self.res(500, {"runId": "r", "status": "FAILED"}), receipt_body={
+            "cost": {"value": 0.008}}), 24000), (8000, "cost"))             # the receipt read with one GET
         self.assertEqual(engine.reply_cost(self.res(400, {"code": 400, "errorCode": "MAX_COST_EXCEEDED"}), 24000),
                          (0, "no_run"))
         # a rate-limited run body with no receipt is never booked at the hold; with a receipt, the receipt
@@ -623,7 +643,7 @@ class BatchTests(EngineCase):
         n = {"a": 0}
 
         def people(payload, key):
-            if ":c0001." in key:
+            if "northwind-grocers-a" in json.dumps(payload):
                 n["a"] += 1
                 if n["a"] == 1:
                     raise TimeoutError("timed out")
@@ -1184,7 +1204,7 @@ class EndToEndTests(EngineCase):
 
         # every POST carried the idempotency key, the tag and maxCost = hold
         for p in self.fake.posts:
-            self.assertRegex(p["key"], r"^t1:n:[cp]\d+(\.d\d)?\.\d[a-z](\.t\d)?:\d+$")
+            self.assertRegex(p["key"], r"^t1:[cp]\d+(\.d\d)?\.\d[a-z](\.t\d)?:\d+$")
             self.assertEqual(p["payload"]["tag"], "t1")
             self.assertIn("maxCost", p["payload"])
             self.assertNotIn("Authorization", p["headers"])        # no MONID_API_KEY in the test environment
@@ -1559,7 +1579,7 @@ class ReplayTests(EngineCase):
 
         def decide():
             if os.path.exists(self.path("needs_decision.json")) and "posts" not in n:
-                n["posts"] = [p["key"] for p in self.fake.posts]
+                n["posts"] = len(self.fake.posts)
                 with open(os.path.join(self.runs_dir, "t1", "decisions", "wallet.json"), "w") as f:
                     json.dump({"action": "resume"}, f)
 
@@ -1567,22 +1587,101 @@ class ReplayTests(EngineCase):
         state = self.run_engine([ROW_A], cap=5.0, minutes=30)
         with open(self.path("needs_decision.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f)["tool"], "wallet")
-        self.assertEqual(n["posts"], [K("c0001.1a"), K("c0001.2a.t1")])   # no cascade through the other tools
+        self.assertEqual([p["key"] for p in self.fake.posts[:n["posts"]]],
+                         [K("c0001.1a"), K("c0001.2a.t1")])                 # no cascade through the other tools
         self.assertEqual(self.fake.keys_for(OB, PEOPLE)[1], K("c0001.2a.t1", 2))   # resumed with a new key
         self.assertEqual(state["spent"], 0)
 
-    def test_start_nonce_keeps_keys_apart_when_a_run_id_is_reused(self):
+    def test_keys_are_stable_and_content_based(self):
         self.fake.on(OB, RESOLVE, lambda p, k: ok(self.fake, OB, RESOLVE, NOT_FOUND))
-        for nonce in ("aaa", "bbb", None):
-            engine.run_engine([ROW_A], 0.0, 600, "same", runs_dir=os.path.join(self.tmp.name, nonce or "default"),
+        for folder in ("one", "two"):                                # two separate processes, same --run-id
+            engine.run_engine([ROW_A], 0.0, 600, "same", runs_dir=os.path.join(self.tmp.name, folder),
                               transport_fn=self.fake.transport, clock=self.clock.now, sleep=self.clock.sleep,
-                              out=self.out.append, nonce=nonce)
+                              out=self.out.append)
         keys = [p["key"] for p in self.fake.posts]
-        self.assertEqual(keys[:4], ["same:aaa:c0001.1a:1", "same:aaa:c0001.1b:1",
-                                    "same:bbb:c0001.1a:1", "same:bbb:c0001.1b:1"])
-        self.assertEqual(keys[4], "same:%s:c0001.1a:1" % engine.START_NONCE)
-        self.assertEqual(len(set(keys)), 6)
-        self.assertTrue(engine.START_NONCE)
+        self.assertEqual(keys[:2], keys[2:])                         # same request in the same run = same key
+        self.assertEqual(len(set(keys)), 2)                          # different requests never collide
+        for p in self.fake.posts[:2]:
+            rk = engine.request_key(p["payload"]["provider"], p["payload"]["endpoint"], p["payload"]["input"])
+            self.assertEqual(p["key"], "same:%s:1" % rk[:40])
+        self.assertFalse(hasattr(engine, "START_NONCE"))
+
+
+class RerunTests(EngineCase):
+    """A rerun with the same --run-id after a crash or a stop (rule 11)."""
+
+    def test_rerun_reuses_ok_replies_from_the_raw_cache_with_no_call(self):
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}, micro=4000))
+        self.run_engine([ROW_A], cap=5.0)
+        count = lambda: len(self.fake.keys_for(OB, RESOLVE) + self.fake.keys_for(OB, PEOPLE))
+        first = count()
+        state = self.run_engine([ROW_A], cap=5.0)
+        self.assertGreater(first, 0)
+        self.assertEqual(count(), first)                             # every ok reply came from the cache: no call
+        self.assertEqual(state["spent"], 0)
+
+    def test_rerun_goes_on_from_the_next_attempt_after_a_rate_limit(self):
+        n = {"calls": 0}
+
+        def route(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:                                      # a provider 429 inside a run: Monid stores it
+                return 429, {"Retry-After": "30"}, run_body(self.fake, OB, RESOLVE, None, status="FAILED",
+                                                            provider_http=429)
+            return ok(self.fake, OB, RESOLVE, resolve_out("Northwind Grocers", "northwindgrocers.co.uk",
+                                                          "northwind-grocers"))
+
+        self.fake.on(OB, RESOLVE, route)
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}))
+        self.run_engine([ROW_A], cap=0.0, minutes=0.5)               # the bell rings during the 90 s break
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a")])
+        state = self.run_engine([ROW_A], cap=0.0)                    # "crash" and rerun, same --run-id
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a"), K("c0001.1a", 2)])
+        self.assertEqual(state["companies"][0]["step1"], "ok")       # attempt 1 would have replayed the 429
+
+    def test_rerun_goes_on_from_the_next_attempt_after_an_uncharged_failure(self):
+        n = {"calls": 0}
+
+        def route(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:
+                return 500, {}, run_body(self.fake, OB, RESOLVE, None, micro=0, status="FAILED")
+            return ok(self.fake, OB, RESOLVE, resolve_out("Northwind Grocers", "northwindgrocers.co.uk",
+                                                          "northwind-grocers"))
+
+        self.fake.on(OB, RESOLVE, route)
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}))
+        self.run_engine([ROW_A], cap=0.0, minutes=0.5)               # the bell rings during the 60 s retry wait
+        self.run_engine([ROW_A], cap=0.0)
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a"), K("c0001.1a", 2)])
+        self.assertEqual(n["calls"], 2)                              # the second try, and no third
+
+    def test_rerun_never_gives_a_third_try(self):
+        self.fake.on(OB, RESOLVE, lambda p, k: (500, {}, run_body(self.fake, OB, RESOLVE, None, status="FAILED")))
+        self.run_engine([ROW_A], cap=0.0)
+        first = self.fake.keys_for(OB, RESOLVE)
+        self.assertEqual(first, [K("c0001.1a"), K("c0001.1a", 2), K("c0001.1b"), K("c0001.1b", 2)])
+        self.run_engine([ROW_A], cap=0.0)
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), first)     # both tries were used: no call on the rerun
+
+    def test_rerun_after_a_crash_in_flight_sends_the_same_key_again(self):
+        # the first process died with the call in flight: the request line exists, no reply line.
+        # the rerun sends the SAME key, so Monid returns the stored run and charges nothing twice
+        charged = []
+
+        def route(payload, key):
+            charged.append(key)                                      # only reached when Monid has no stored run
+            return ok(self.fake, OB, RESOLVE, resolve_out("Northwind Grocers", "northwindgrocers.co.uk",
+                                                          "northwind-grocers"))
+
+        self.fake.on(OB, RESOLVE, route)
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}))
+        self.run_engine([ROW_A], cap=0.0)
+        os.remove(self.path("replies.jsonl"))                        # as if the reply never reached the disk
+        self.run_engine([ROW_A], cap=0.0)
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a"), K("c0001.1a")])
+        self.assertEqual(len(charged), 1)                            # the second POST was a replay
 
 
 class PollTests(EngineCase):
@@ -1787,7 +1886,7 @@ class OutputLabelTests(EndToEndTests):
         rows = [dict(ROW_A, Account="Samename Trading", Domain="one.example"),
                 dict(ROW_A, Account="Samename Trading", Domain="one.example")]
         state = self.run_engine(rows, cap=5.0)
-        self.assertEqual(self.fake.keys_for("mrscraper", "/serp/google"), [K("c0001.1c"), K("c0002.1c")])
+        self.assertEqual(self.fake.keys_for("mrscraper", "/serp/google"), [K("c0001.1c"), K("c0001.1c")])   # same request, same key
         self.assertEqual(state["carried"], 0)
         self.assertEqual(sum(1 for j in state["jobs"] if j["carry"]), 0)
         with open(self.path("ledger.csv"), newline="") as f:
@@ -2005,6 +2104,52 @@ class OnePaidCallTests(EngineCase):
         keys = self.fake.keys_for(OB, PEOPLE)
         self.assertEqual(keys[:3], [K("c0001.2a.t1"), K("c0001.2a.t1", 2), K("c0001.2a.t2")])
         self.assertGreaterEqual(self.fake.posts[2]["t"] - self.fake.posts[1]["t"], 60)
+
+    def failed_without_receipt(self, payload):
+        body = run_body(self.fake, OB, PEOPLE, None, status="FAILED")
+        del body["billing"]
+        return 500, {}, body
+
+    def test_failed_run_with_a_get_receipt_of_zero_gets_a_second_try(self):
+        def route(payload):
+            status, headers, body = self.failed_without_receipt(payload)
+            self.fake.runs[body["runId"]] = [(200, {}, dict(body, billing={"reportedCost": {
+                "value": 0, "unit": "MICRO_DOLLAR"}}))]
+            return status, headers, body
+
+        state = self.people_then_nothing(route)
+        self.assertEqual(self.fake.keys_for(OB, PEOPLE)[:3], [K("c0001.2a.t1"), K("c0001.2a.t1", 2), K("c0001.2a.t2")])
+        self.assertEqual(len(self.fake.gets), 1)                     # ONE free GET for the receipt
+        self.assertEqual([x["kind"] for x in self.lines("replies.jsonl") if x["stage"] == "2a.t1"][:3],
+                         ["reply", "receipt", "outcome"])
+        self.assertEqual(state["spent"], 0)
+
+    def test_failed_run_with_a_get_receipt_above_zero_is_charged_and_final(self):
+        def route(payload):
+            status, headers, body = self.failed_without_receipt(payload)
+            self.fake.runs[body["runId"]] = [(200, {}, dict(body, cost={"value": 0.004, "currency": "USD"}))]
+            return status, headers, body
+
+        state = self.people_then_nothing(route)
+        self.assertEqual(self.fake.keys_for(OB, PEOPLE)[:2], [K("c0001.2a.t1"), K("c0001.2a.t2")])
+        self.assertEqual(state["spent"], 4000)
+
+    def test_failed_run_with_no_receipt_anywhere_gets_a_second_try(self):
+        state = self.people_then_nothing(self.failed_without_receipt)
+        self.assertEqual(self.fake.keys_for(OB, PEOPLE)[:3], [K("c0001.2a.t1"), K("c0001.2a.t1", 2), K("c0001.2a.t2")])
+        self.assertEqual(len(self.fake.gets), 1)
+        self.assertEqual(state["spent"], 0)                          # old code: booked the hold, no second try
+
+    def test_completed_run_with_no_receipt_is_booked_at_the_hold_and_final(self):
+        def route(payload):
+            body = run_body(self.fake, OB, PEOPLE, {"status": "not_found"})
+            del body["billing"]
+            return 200, {}, body
+
+        state = self.people_then_nothing(route)
+        self.assertEqual(self.fake.keys_for(OB, PEOPLE)[:2], [K("c0001.2a.t1"), K("c0001.2a.t2")])   # no second try
+        self.assertEqual(len(self.fake.gets), 1)
+        self.assertEqual(state["spent"], engine.to_micro(CFG["tools"]["ob_people"]["hold"]))
 
     def test_failures_never_get_a_third_try(self):
         self.resolve_ok()

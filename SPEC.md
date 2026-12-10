@@ -311,9 +311,12 @@ or `/company/`.
    `spent + carried + held_in_batch + hold <= cap`, where `carried` is the holds of stuck calls
    still waiting for their second try. Every run request sends
    `"maxCost": hold`. After a reply, actual cost = `billing.reportedCost` (value
-   converted from unit MICRO_DOLLAR / CENT / DOLLAR), else `cost.value`; with no receipt: 0 for
-   a rate-limited or wallet/BLOCKED reply and for an Error reply with no runId (no run exists),
-   else the hold (conservative). Ledger line per call to `runs/<run_id>/ledger.csv`.
+   converted from unit MICRO_DOLLAR / CENT / DOLLAR), else `cost.value`. "Charged" always comes from a real
+   receipt: if a final reply has a runId but no receipt, the same call thread does ONE free
+   `GET /v1/runs/{runId}` (raw line kind `receipt`) and uses its receipt. Still no receipt: 0 for
+   a rate-limited or wallet reply, for an Error reply with no runId (no run exists) and for a run
+   whose status is FAILED, TIMED_OUT, STOPPED or BLOCKED (not charged); a COMPLETED run with no
+   receipt is booked at the hold (conservative) and counts as charged. Ledger line per call to `runs/<run_id>/ledger.csv`.
    The Monid wallet is never read. The summary reports carried holds separately from spent.
    **cap_reached:** when `spent + hold > cap` for an item's next call, the call can never fit:
    the item's step is marked `cap_reached` (shown in the notes / the connection source) and no
@@ -375,10 +378,17 @@ or `/company/`.
     that wait is added to the timeout, so gateway 429s on polls never make a run "stuck".
     A failed poll is logged and polling goes on.
 11. **Idempotency.** Every POST sends header
-    `idempotency-key: <run_id>:<start_nonce>:<task_id>:<attempt>` and `"tag": "<run_id>"` in
-    the body. `start_nonce` is fixed per process start, so keys never collide when a `--run-id`
-    is reused. `attempt` changes on every "new key" retry: after an uncharged failure (rule 7),
-    after a rate limit (rule 8) and after a wallet resume (rule 9). A stuck call keeps its key.
+    `idempotency-key: <run_id>:<request_key[:40]>:<attempt>` and `"tag": "<run_id>"` in the body,
+    where `request_key` is the cache key of rule 3 (sha256 of provider + endpoint + canonical input).
+    The same request in the same run always has the same key, and different requests never collide.
+    `attempt` changes on every "new key" retry: after an uncharged failure (rule 7), after a rate
+    limit (rule 8) and after a wallet resume (rule 9). A stuck call keeps its key.
+    A rerun with the same `--run-id` (after a crash or a stop) reuses ok replies from the raw cache
+    with no call. For every other request it reads this run's `requests.jsonl` and `replies.jsonl`
+    and goes on from the highest attempt already used: the SAME attempt if that call never ended or
+    was charged (Monid returns the stored run, no second charge), the NEXT attempt if its reply was a
+    rate limit, a wallet refusal or an uncharged failure. Tries already used still count (rule 7).
+    A reply Monid replays for a key whose cost is already booked in this process is booked at 0.
 12. **Code lock.** `engine.py run` refuses to start unless
     `sha256(engine.py bytes + config.json bytes)` equals the hash in `APPROVED`.
     `engine.py approve` writes that hash. Only a person approves: agents run

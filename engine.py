@@ -48,7 +48,6 @@ ENGINE_PATH = os.path.join(BASE_DIR, "engine.py")
 APPROVED_PATH = os.path.join(BASE_DIR, "APPROVED")
 LOCK_PATH = os.path.join(BASE_DIR, "engine.lock")
 RUNS_DIR = os.path.join(BASE_DIR, "runs")
-START_NONCE = "%x%04x" % (int(time.time()), os.getpid() % 65536)   # fixed per process start (idempotency keys)
 
 # ---------------------------------------------------------------- 1. config + tiny helpers
 
@@ -434,6 +433,46 @@ def base_headers():
 
 
 
+def load_prior_attempts(state):
+    """A rerun with the same --run-id: per request_key, the attempt to start from and the tries already used.
+    Keys are stable ({run_id}:{request_key[:40]}:{attempt}), so sending a key again makes Monid return the
+    stored run instead of charging again. We go on from the highest attempt in this run's requests.jsonl:
+    the SAME attempt if its call never ended (crash, stuck) or was charged; the NEXT attempt if its reply
+    was a rate limit, a wallet refusal or a failed run that was not charged (those would only be replayed)."""
+    prior, last = {}, {}
+    for line in read_lines(os.path.join(state["run_dir"], "requests.jsonl")):
+        rk, attempt = line.get("request_key"), key_attempt(line.get("idempotency_key"))
+        if rk and attempt:
+            prior.setdefault(rk, {"attempt": 1, "tries": 0, "used_up": False})
+            prior[rk]["attempt"] = max(prior[rk]["attempt"], attempt)
+    for line in read_lines(os.path.join(state["run_dir"], "replies.jsonl")):
+        rk = line.get("request_key")
+        if line.get("kind") == "outcome" and rk in prior:
+            if line.get("outcome") not in ("rate_limited", "wallet"):
+                prior[rk]["tries"] += 1
+            last[(rk, key_attempt(line.get("idempotency_key")))] = line
+    for rk, p in prior.items():
+        end = last.get((rk, p["attempt"]), {})
+        if end.get("outcome") in ("rate_limited", "wallet") or (end.get("outcome") == "error" and not end.get("charged")):
+            p["attempt"] += 1
+            p["used_up"] = end.get("outcome") == "error" and p["tries"] >= CFG["max_tries"]
+    state["prior"] = prior
+
+
+def read_lines(path):
+    """The JSON objects of a .jsonl file (missing file -> none; broken lines are skipped)."""
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return [x for x in (parse_json(raw) for raw in f) if isinstance(x, dict)]
+
+
+def key_attempt(key):
+    """The attempt number at the end of an idempotency key. -> int or None"""
+    tail = str(key or "").rsplit(":", 1)[-1]
+    return int(tail) if tail.isdigit() else None
+
+
 def is_final(body):
     return isinstance(body, dict) and body.get("status") in CFG["final_statuses"]
 
@@ -480,6 +519,23 @@ def poll_run(state, call, res, deadline, wait):
             return
 
 
+def fetch_receipt(state, call, res):
+    """A final reply with a runId but no receipt: ONE free GET /v1/runs/{runId} to read the receipt.
+    Logged as a raw line, kind "receipt". "Charged" must come from a real receipt, never from a guess."""
+    body = res["body"]
+    if res["error"] or not is_final(body) or not body.get("runId") or receipt(body):
+        return
+    url = "%s/v1/runs/%s" % (CFG["api_base"], urllib.parse.quote(body["runId"], safe=""))
+    try:
+        status, headers, raw = state["transport"]("GET", url, base_headers(), None, CFG["tools"][call["tool"]]["timeout_s"])
+    except Exception as e:
+        log_raw(state, call, "receipt", None, {}, b"", error=repr(e))
+        return
+    line, text = log_raw(state, call, "receipt", status, headers, raw)
+    if status == 200:
+        res["receipt_body"] = parse_json(text)
+
+
 def run_call(state, call):
     """One call, in its own thread: POST (or poll-only for a stuck retry that has a runId), then the polls.
     Every response is appended to replies.jsonl as raw text and fsync'd BEFORE it is decoded. At the end an
@@ -512,13 +568,18 @@ def run_call(state, call):
     except Exception as e:
         res["outcome"], res["retry_after"] = "error", None
         res["error"] = res["error"] or "classify: %r" % (e,)
+    res["cost"], res["cost_source"] = 0, ""
+    if res["outcome"] != "stuck":                      # stuck = no reply, so no receipt to read
+        fetch_receipt(state, call, res)
+        res["cost"], res["cost_source"] = reply_cost(res, call["hold"], res["outcome"])
     append_line(state, "replies", {
         "ts": now_iso(), "run_id": state["run_id"], "kind": "outcome", "batch": call["batch"],
         "task_id": call["task_id"], "item_id": call["item_id"], "step": call["step"], "stage": call["stage"],
         "tool": call["tool"], "provider": call["provider"], "endpoint": call["endpoint"],
         "idempotency_key": call["idempotency_key"], "request_key": call["request_key"], "input": call["input"],
         "http_status": res["http_status"], "monid_run_id": res["monid_run_id"], "reply_line": res["line"],
-        "retry_after": res["retry_after"], "error": res["error"], "outcome": res["outcome"]})
+        "retry_after": res["retry_after"], "error": res["error"], "outcome": res["outcome"],
+        "charged": res["cost"] > 0})
     return res
 
 
@@ -604,10 +665,10 @@ def ceil_micro(x):
     return int(x) if x == int(x) else int(x) + 1
 
 
-def reply_cost(res, hold, outcome=""):
-    """Rule 5: billing.reportedCost, else cost.value, else the hold. -> (micro-dollars, source)
-    A rate-limited or wallet-refused reply with no receipt costs 0, never the hold."""
-    body = res["body"] if isinstance(res["body"], dict) else {}
+def receipt(body):
+    """The receipt in a run body: billing.reportedCost, else cost.value. -> (micro-dollars, source) or None"""
+    if not isinstance(body, dict):
+        return None
     rc = (body.get("billing") or {}).get("reportedCost") if isinstance(body.get("billing"), dict) else None
     if isinstance(rc, dict) and isinstance(rc.get("value"), (int, float)):
         factor = {"MICRO_DOLLAR": 1, "CENT": 10_000, "DOLLAR": 1_000_000}.get(rc.get("unit"))
@@ -616,10 +677,23 @@ def reply_cost(res, hold, outcome=""):
     cost = body.get("cost")
     if isinstance(cost, dict) and isinstance(cost.get("value"), (int, float)):
         return ceil_micro(cost["value"] * 1_000_000), "cost"
+    return None
+
+
+def reply_cost(res, hold, outcome=""):
+    """Rule 5: the receipt in the reply, else the receipt read with one GET. -> (micro-dollars, source)
+    No receipt anywhere: a refused, failed, timed-out or stopped run costs 0 (not charged);
+    a COMPLETED run is booked at the hold (conservative for the cap) and counts as charged."""
+    body = res["body"] if isinstance(res["body"], dict) else {}
+    found = receipt(body) or receipt(res.get("receipt_body"))
+    if found:
+        return found
     if outcome in ("rate_limited", "wallet"):
         return 0, "no_charge"                       # refused before any work was done
     if res["http_status"] and not body.get("runId"):
         return 0, "no_run"                          # an Error reply with no runId: no run exists, nothing charged
+    if body.get("status") in CFG["not_charged_statuses"]:
+        return 0, "no_charge"                       # FAILED / TIMED_OUT / STOPPED / BLOCKED without a receipt
     return hold, "hold"
 
 
@@ -1364,7 +1438,7 @@ def settle_carry(state, job):
 def reset_stage(state, job):
     """Fresh counters for the stage the job now stands on."""
     settle_carry(state, job)
-    job.update(attempt=1, tries=0, not_before=0.0, monid_run_id=None, input=None)
+    job.update(attempt=1, tries=0, not_before=0.0, monid_run_id=None, input=None, resumed=None)
 
 
 def advance(state, job, real=True):
@@ -1440,6 +1514,14 @@ def prepare_job(state, job):
         state["cache_hits"] += 1
         apply_ok(state, job, body, ref)
         return "progress", None
+    if job["resumed"] != rk:                           # rerun with the same --run-id: go on where this request stopped
+        job["resumed"] = rk
+        prior = state["prior"].pop(rk, None)
+        if prior:
+            job.update(attempt=prior["attempt"], tries=prior["tries"])
+            if prior["used_up"]:
+                advance(state, job)                    # both tries were made and not charged: never a third
+                return "progress", None
     if "wallet" in state["blocked"]:
         return "wait", None
     if state["clock"]() < max(job["not_before"], state["paused_until"].get(key, 0.0)):
@@ -1449,7 +1531,7 @@ def prepare_job(state, job):
                     "stage": stage_key(stage), "tool": stage["tool"], "tool_key": key,
                     "provider": tool["provider"], "endpoint": tool["endpoint"], "input": job["input"],
                     "request_key": rk, "hold": to_micro(tool["hold"]), "monid_run_id": job["monid_run_id"],
-                    "idempotency_key": "%s:%s:%s:%d" % (state["run_id"], state["nonce"], task_id, job["attempt"])}
+                    "idempotency_key": "%s:%s:%d" % (state["run_id"], rk[:40], job["attempt"])}
 
 
 def build_batch(state):
@@ -1539,8 +1621,11 @@ def process_result(state, call, res, counts):
             job["carry"] = hold
             state["carried"] += hold
     else:
-        cost, source = reply_cost(res, hold, outcome)
+        cost, source = res["cost"], res["cost_source"]  # from a real receipt (run_call read it)
         action = next_action(job, outcome, cost > 0)
+        if call["idempotency_key"] in state["booked"]:
+            cost, source = 0, "replay"                 # Monid replayed a stored reply: its cost is already booked
+        state["booked"].add(call["idempotency_key"])
     state["spent"] += cost
     state["ledger"].writerow([now_iso(), state["run_id"], call["batch"], call["task_id"], call["tool"],
                               call["provider"], call["endpoint"], call["idempotency_key"],
@@ -1778,7 +1863,7 @@ def open_append(path):
 
 
 def run_engine(rows, cap_usd, minutes, run_id, runs_dir=None, transport_fn=None, clock=time.time,
-               sleep=time.sleep, stop=None, out=print, nonce=None):
+               sleep=time.sleep, stop=None, out=print):
     """The engine. Returns the state (tests read it). `transport_fn`, `clock` and `sleep` can be faked."""
     runs_dir = runs_dir or RUNS_DIR
     run_dir = os.path.join(runs_dir, run_id)
@@ -1786,15 +1871,16 @@ def run_engine(rows, cap_usd, minutes, run_id, runs_dir=None, transport_fn=None,
     input_columns = []
     for row in rows:
         input_columns += [k for k in row if k not in input_columns]
-    state = {"run_id": run_id, "nonce": nonce or START_NONCE, "runs_dir": runs_dir, "run_dir": run_dir,
+    state = {"run_id": run_id, "runs_dir": runs_dir, "run_dir": run_dir,
              "transport": transport_fn or transport, "clock": clock, "sleep": sleep, "out": out,
              "stop": stop or threading.Event(), "started": clock(), "deadline": clock() + minutes * 60.0,
              "cap": to_micro(cap_usd), "spent": 0, "carried": 0, "input_columns": input_columns,
              "jobs": [], "companies": [], "persons": {}, "cache": {}, "people_index": {},
-             "paused_until": {}, "blocked": {}, "skipped": set(), "parse_errors": [],
+             "paused_until": {}, "blocked": {}, "skipped": set(), "parse_errors": [], "booked": set(),
              "batch_no": 0, "total_calls": 0, "cache_hits": 0,
              "file_lock": threading.Lock(), "files": {}, "line_no": {}}
     load_raw_cache(state)                              # rule 3 + 4: before the raw files of this run are opened
+    load_prior_attempts(state)                         # rule 11: a rerun goes on from the attempts already used
     for name in ("requests", "replies"):
         state["files"][name], state["line_no"][name] = open_append(os.path.join(run_dir, name + ".jsonl"))
     ledger_path = os.path.join(run_dir, "ledger.csv")
