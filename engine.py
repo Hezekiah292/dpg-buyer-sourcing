@@ -26,6 +26,7 @@ Time is used for three things only: the bell (--minutes: no new batch after it),
 this file plans, orders or skips work by time.
 """
 import argparse
+import base64
 import concurrent.futures
 import csv
 import hashlib
@@ -144,27 +145,62 @@ def same_domain(a, b):
     return bool(ra) and ra == rb
 
 
-# The slug stops at / ? # & ; = % whitespace, quotes and brackets (so "&rut=..." of a redirect is not swallowed).
+# The one LinkedIn URL shape, used everywhere:
+#   scheme   https:// or http:// or none
+#   host     linkedin.com, www. / m. / mobile. / any 2-letter country subdomain (uk. de. ca. ...)
+#   person   /in/<slug>  or the old /pub/<name>/<a>/<b>/<c>
+#   company  /company/<slug>, /showcase/<slug>, /school/<slug>
+#   slug     letters, digits, hyphen, underscore (text is URL-decoded first); it ends at the first other
+#            character ( / ? # & ; = " ' < > ) whitespace or the end ). /in/name/en keeps only "name".
 LINKEDIN_RE = re.compile(
-    r"(?<![\w.-])(?:https?://)?(?:[a-z0-9-]+\.)?linkedin\.com/(in|company)/([^/?#&;=%\s\"'<>()\[\]]+)", re.I)
+    r"(?<![\w.-])(?:https?://)?(?:(?:www|m|mobile|[a-z]{2})\.)?linkedin\.com"
+    r"/(in|pub|company|showcase|school)/([\w%-]+(?:/[\w%-]+){0,3})", re.I)
+
+
+def open_links(text):
+    """URL-decode a text and open redirect wrappers, so wrapped LinkedIn URLs become plain:
+    DuckDuckGo uddg=https%3A%2F%2F... (decoding is enough) and Bing u=a1<base64 of the URL>."""
+    def bing(m):
+        try:
+            return "u=" + base64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4)).decode("utf-8", "replace")
+        except ValueError:
+            return m.group(0)
+    return re.sub(r"\bu=a1([A-Za-z0-9_-]{8,})", bing, urllib.parse.unquote(text or ""))
+
+
+def linkedin_from_match(m):
+    kind, parts = m.group(1).lower(), m.group(2).split("/")
+    if kind == "pub":
+        return "https://www.linkedin.com/pub/" + "/".join(parts[:4]).lower()
+    seg = parts[0] if is_member_id(parts[0]) else parts[0].lower()
+    return "https://www.linkedin.com/%s/%s" % ("in" if kind == "in" else "company", seg)
 
 
 def normalize_linkedin(url):
-    """-> https://www.linkedin.com/in/<slug> or /company/<slug>; '' if it is not such a URL.
-    The input is URL-decoded first, so a redirect value like uddg=https%3A%2F%2Fuk.linkedin.com%2Fin%2Fx works."""
-    m = LINKEDIN_RE.search(urllib.parse.unquote(url or ""))
-    if not m:
-        return ""
-    return "https://www.linkedin.com/%s/%s" % (m.group(1).lower(), urllib.parse.quote(m.group(2), safe="-_.~"))
+    """-> https://www.linkedin.com/in/<slug> (lowercase unless a member id), .../pub/<name>/<a>/<b>/<c>,
+    or .../company/<slug>; '' if it is not a LinkedIn person or company URL. A bare path (/in/x) is accepted."""
+    text = open_links(url).strip()
+    if text.startswith("/"):
+        text = "linkedin.com" + text
+    m = LINKEDIN_RE.search(text)
+    return linkedin_from_match(m) if m else ""
+
+
+def is_person_url(normalized):
+    return normalized.startswith(("https://www.linkedin.com/in/", "https://www.linkedin.com/pub/"))
+
+
+def person_url(value):
+    """The normalized person URL (/in/ or /pub/) in a string value, else ''."""
+    n = normalize_linkedin(value) if isinstance(value, str) else ""
+    return n if is_person_url(n) else ""
 
 
 def slug(url):
-    """Last path segment, URL-decoded and lowercased (member-id slugs kept as they are)."""
+    """The person/company key of a LinkedIn URL: the decoded, lowercased slug (member ids keep their case);
+    for an old /pub/ URL the full path name/a/b/c."""
     n = normalize_linkedin(url)
-    if not n:
-        return ""
-    seg = urllib.parse.unquote(n.rsplit("/", 1)[1])
-    return seg if is_member_id(seg) else seg.lower()
+    return n.split("/", 4)[4] if n else ""
 
 
 def is_member_id(seg):
@@ -276,6 +312,8 @@ def load_raw_cache(state):
                     continue
                 if line.get("kind") == "outcome":
                     body = bodies.get(line.get("reply_line"))
+                    if is_rate_limited({"http_status": line.get("http_status"), "body": body}):
+                        continue                       # an old rate-limit reply is never reused, whatever it was called
                     if line.get("outcome") == "ok" and isinstance(body, dict):
                         rk = request_key(line.get("provider", ""), line.get("endpoint", ""), line.get("input"))
                         state["cache"][rk] = (body, "%s/replies.jsonl:%d" % (rid, line["reply_line"]))
@@ -286,7 +324,10 @@ def load_raw_cache(state):
                     index_people(state, body)
 
 
-URL_VALUE_RE = re.compile(r"^\s*(?:https?://)?(?:[a-z0-9-]+\.)?linkedin\.com/in/\S+\s*$", re.I)
+def url_values(d):
+    """Person URLs held directly by a dict (values that ARE a URL, not prose that mentions one)."""
+    return [person_url(v) for v in d.values()
+            if isinstance(v, str) and len(v) < 500 and " " not in v.strip() and person_url(v)]
 
 
 def index_people(state, node):
@@ -297,7 +338,7 @@ def index_people(state, node):
         return
     if not isinstance(node, dict):
         return
-    urls = [normalize_linkedin(v) for v in node.values() if isinstance(v, str) and URL_VALUE_RE.match(v)]
+    urls = url_values(node)
     if urls:
         names = []
         for k in CFG["index_name_keys"]:
@@ -464,11 +505,8 @@ def run_call(state, call):
                 res["monid_run_id"] = body["runId"]
                 if 200 <= status < 300 and not is_final(body):
                     poll_run(state, call, res, deadline, CFG["poll_interval_s"])
-    except TimeoutError:
-        res["error"] = "timeout"
-    except Exception as e:
-        timed_out = isinstance(getattr(e, "reason", None), TimeoutError) or "timed out" in str(e).lower()
-        res["error"] = "timeout" if timed_out else "network: %r" % (e,)
+    except Exception as e:                             # timeout or broken connection: no reply either way
+        res["error"] = "no reply: %r" % (e,)
     try:
         res["outcome"], res["retry_after"] = classify(res)
     except Exception as e:
@@ -484,40 +522,63 @@ def run_call(state, call):
     return res
 
 
+def find_key(node, names):
+    """First value of a key with one of these names, anywhere in a JSON value. -> value or None"""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k in names and v is not None:
+                return v
+        node = list(node.values())
+    if isinstance(node, list):
+        for x in node:
+            found = find_key(x, names)
+            if found is not None:
+                return found
+    return None
+
+
+def is_rate_limited(reply):
+    """True if the reply ({"http_status", "body"}) is a rate limit in ANY of its disguises. Checked on every
+    reply before the ok branch, and again on every cached reply at start. Such a reply is never data."""
+    body = reply.get("body") if isinstance(reply.get("body"), dict) else {}
+    pr = body.get("providerResponse") if isinstance(body.get("providerResponse"), dict) else {}
+    if reply.get("http_status") == 429 or pr.get("httpStatus") == 429 or body.get("errorCode") == "RATE_LIMITED":
+        return True
+    out = body.get("output")
+    if find_key(out, CFG["rate_limit_keys"]) is not None:      # retryAfter / retryAfterSeconds / retry_after
+        return True
+    texts = [body.get("message"), body.get("error")]
+    if isinstance(out, dict):
+        texts += [out.get("status"), out.get("error"), out.get("message")]
+    texts += [t.get("message") for t in texts if isinstance(t, dict)]
+    return any(isinstance(t, str) and re.search(CFG["rate_limit_text_regex"], t) for t in texts)
+
+
 def find_retry_after(res):
-    """Seconds from the Retry-After header, output.retryAfterSeconds, or the error body. None if no number."""
+    """Seconds from the Retry-After header, a retryAfter* key anywhere in the body, or the text. None if no number."""
     v = seconds(header(res["headers"], "Retry-After"))
-    if v is not None:
-        return v
-    body = res["body"] if isinstance(res["body"], dict) else {}
-    out = body.get("output") if isinstance(body.get("output"), dict) else {}
-    err = body.get("error") if isinstance(body.get("error"), dict) else {}
-    for d in (out, body, err):
-        for k in ("retryAfterSeconds", "retryAfter", "retry_after"):
-            if seconds(d.get(k)) is not None:
-                return seconds(d.get(k))
-    m = re.search(r"retry.?after\D{0,20}(\d+)", res["text"] or "", re.I)
-    return float(m.group(1)) if m else None
+    if v is None:
+        v = seconds(find_key(res["body"], CFG["rate_limit_keys"]))
+    if v is None:
+        m = re.search(r"retry.?after\D{0,20}(\d+)", res["text"] or "", re.I)
+        v = float(m.group(1)) if m else None
+    return v
 
 
 def classify(res):
-    """-> (outcome, retry_after). Outcomes: ok | cant | error | stuck | rate_limited | wallet (rules 7-9)."""
-    if res["error"] == "timeout":
-        return "stuck", None                        # no final reply within the tool timeout
+    """-> (outcome, retry_after). Outcomes: ok | cant | error | stuck | rate_limited | wallet.
+    stuck = no reply (tool timeout or network error); error = a reply that says the run failed."""
     if res["error"]:
-        return "error", None                        # network error
+        return "stuck", None                        # no final reply: timeout, or the connection broke
     s = res["http_status"] or 0
     body = res["body"] if isinstance(res["body"], dict) else {}
     run_status = body.get("status")
     pr = body.get("providerResponse") if isinstance(body.get("providerResponse"), dict) else {}
     ps = pr.get("httpStatus") if isinstance(pr.get("httpStatus"), int) else 0
-    out = body.get("output") if isinstance(body.get("output"), dict) else {}
     if s == 402 or body.get("errorCode") == "WALLET_INSUFFICIENT_FUNDS" or run_status == "BLOCKED":
         return "wallet", None                       # wallet empty, or a workspace budget/wallet control said no
-    told_to_wait = seconds(out.get("retryAfterSeconds")) is not None \
-        or str(out.get("status")).lower() in CFG["rate_limit_output_statuses"]
-    if s == 429 or ps == 429 or body.get("errorCode") == "RATE_LIMITED" or told_to_wait:
-        return "rate_limited", find_retry_after(res)   # also a 200 whose output says "rate limited": never ok
+    if is_rate_limited(res):
+        return "rate_limited", find_retry_after(res)   # always before the ok branch: never data, never cached
     if s == 409:
         return "stuck", None                        # IDEMPOTENCY_KEY_IN_USE: repeat with the same key
     if 400 <= ps < 500:
@@ -557,9 +618,8 @@ def reply_cost(res, hold, outcome=""):
         return ceil_micro(cost["value"] * 1_000_000), "cost"
     if outcome in ("rate_limited", "wallet"):
         return 0, "no_charge"                       # refused before any work was done
-    s = res["http_status"] or 0
-    if 400 <= s < 500 and not body.get("runId"):
-        return 0, "no_run"                          # Monid refused the request: no run exists, nothing charged
+    if res["http_status"] and not body.get("runId"):
+        return 0, "no_run"                          # an Error reply with no runId: no run exists, nothing charged
     return hold, "hold"
 
 
@@ -583,8 +643,11 @@ def build_1b(state, job, stage):
 
 def build_1c(state, job, stage):
     # mrscraper  /serp/google  ($0.001)
-    # {"body": {"query": "<Company name> site:linkedin.com/company", "region": "gb", "language": "en"}}
-    query = CFG["company_serp_query"].replace("{name}", job["item"]["name"])
+    # {"body": {"query": "\"<Domain>\" site:linkedin.com/company", "region": "gb", "language": "en"}}
+    c = job["item"]
+    if not c["domain"]:
+        return None
+    query = CFG["company_serp_query"].replace("{domain}", registrable_domain(c["domain"]))
     return {"body": {"query": query, "region": CFG["serp_region"], "language": CFG["serp_language"]}}
 
 
@@ -769,6 +832,9 @@ def set_company_linkedin(company, url, source):
 
 
 def handle_1a(state, job, stage, body, ref):
+    # The website is the base: resolve by domain first. The name check is the guard: even when the
+    # returned domain equals ours, a result whose name does not match is rejected (tesco.com once
+    # resolved to "F&F Clothing store").
     # accept if output.status == "found" and name_match(output.company.name, Company name)
     out, c = output_dict(body), job["item"]
     oc = out.get("company") if isinstance(out.get("company"), dict) else {}
@@ -788,15 +854,19 @@ def handle_1b(state, job, stage, body, ref):
 
 
 def handle_1c(state, job, stage, body, ref):
-    # first output.organic[] whose link matches linkedin\.com/company/([^/?#]+) and whose title name_matches
+    # first output.organic[] whose link is a linkedin.com/company/ page and whose title name_matches
+    # OR whose description contains the domain
     c = job["item"]
+    domain = registrable_domain(c["domain"])
     organic = output_dict(body).get("organic")
     for r in organic if isinstance(organic, list) else []:
         if not isinstance(r, dict):
             continue
-        m = re.search(CFG["company_link_regex"], as_text(r.get("link")), re.I)
-        if m and name_match(as_text(r.get("title")), c["name"]):
-            return set_company_linkedin(c, "https://www.linkedin.com/company/" + m.group(1), "mrscraper")
+        link = open_links(as_text(r.get("link")))
+        if not re.search(r"linkedin\.com/company/", link, re.I):
+            continue
+        if name_match(as_text(r.get("title")), c["name"]) or domain in as_text(r.get("description")).lower():
+            return set_company_linkedin(c, link, "mrscraper")
     return False
 
 
@@ -942,7 +1012,7 @@ def pick_confident(person, results):
     same = {}
     for name_equal, url, text in results:
         url = normalize_linkedin(url)
-        if name_equal and "/in/" in url:
+        if name_equal and is_person_url(url):
             same.setdefault(slug(url), (url, text))
     if len(same) == 1:
         return list(same.values())[0][0]
@@ -985,10 +1055,10 @@ def name_part(title):
 def urls_near_name(person, text):
     """Every linkedin.com/in/<slug> URL in a page. name_equal is True when a piece of the nearby text
     (link text, line, sentence part) IS the full name: exact normalized equality, never a substring."""
-    text = urllib.parse.unquote(text)                  # also decodes redirect links (uddg=https%3A%2F%2F...)
+    text = open_links(text)                            # URL-decoded; DDG uddg= and Bing u= wrappers opened
     want, n, results = norm_name(person["name"]), CFG["nearby_chars"], []
     for m in LINKEDIN_RE.finditer(text):
-        if m.group(1).lower() != "in":
+        if not is_person_url(linkedin_from_match(m)):
             continue
         near = text[max(0, m.start() - n):m.end() + n]
         pieces = re.split(r"[\n\r\[\]()|\u00b7\u2022,.:;<>\"]|\s[-\u2013\u2014]\s", near)
@@ -1037,7 +1107,7 @@ def handle_4e(state, job, stage, body, ref):
         return False
     if not shares_token(result_text(profile) + " " + " ".join(all_strings(profile))[:5000], p["ctx"]):
         return False
-    urls = [normalize_linkedin(v) for v in profile.values() if isinstance(v, str) and URL_VALUE_RE.match(v)]
+    urls = url_values(profile)
     url = urls[0] if urls else "https://www.linkedin.com/in/" + job["input"]["body"]["username"]
     return set_person_url(p, url, "everyinfra")
 
@@ -1050,50 +1120,68 @@ HANDLERS = {"1a": handle_1a, "1b": handle_1b, "1c": handle_1c, "2a": handle_2a, 
 
 # ---------------------------------------------------------------- 8. warm-path extraction
 
-def dict_person(d, in_people_list, is_item):
-    """Is this dict a person? -> {"name", "link", "headline"} or None.
-    Yes only if it has a /in/ link, or a person key (fullName, givenTo, author, firstName+lastName, ...),
-    or it sits under a people key (authors, inventors, members, ...). A dict whose only LinkedIn link is a
-    /company/ or /school/ page is an organization, never a person."""
-    strings = [v for v in d.values() if isinstance(v, str)]
-    link = next((u for u in (normalize_linkedin(v) for v in strings if "linkedin.com/in/" in v.lower()) if u), "")
-    if not link and any(re.search(r"linkedin\.com/(company|school)/", v, re.I) for v in strings):
-        return None
-    name = ""
-    for k in CFG["walker_person_keys"]:
+def looks_like_person(name):
+    """2-5 words, no digits, not an all-caps acronym, none of the organization words (Ltd, University, ...)."""
+    words = name.split()
+    if not CFG["person_name_min_words"] <= len(words) <= CFG["person_name_max_words"]:
+        return False
+    if re.search(r"\d", name) or name.isupper():
+        return False
+    bad = {w.lower() for w in CFG["non_person_words"]}
+    return not any(re.sub(r"\W", "", w).lower() in bad for w in words)
+
+
+def entry_name(d):
+    for k in CFG["walker_name_keys"]:
         if isinstance(d.get(k), str) and d[k].strip():
-            name = d[k].strip()
-            break
-    if not name:
-        for a, b in CFG["walker_name_pairs"]:
-            if isinstance(d.get(a), str) and isinstance(d.get(b), str) and (d[a] + d[b]).strip():
-                name = (d[a].strip() + " " + d[b].strip()).strip()
-    if not name and not is_item and (link or in_people_list) and isinstance(d.get("name"), str):
-        name = d["name"].strip()                       # a bare `name` counts only with a /in/ link or a people key
-    if not name:
-        return None
-    return {"name": name, "link": link, "headline": first_text(d, CFG["walker_headline_keys"])}
+            return d[k].strip()
+    for a, b in CFG["walker_name_pairs"]:
+        if isinstance(d.get(a), str) and isinstance(d.get(b), str) and (d[a] + d[b]).strip():
+            return (d[a].strip() + " " + d[b].strip()).strip()
+    return ""
 
 
-def walk_people(node, in_people_list=False, is_item=False):
-    """Generic walker: recurse through an item and return every person in it.
-    is_item: the node is the publication/patent/project/honor itself (its `name` is the item title)."""
+def entry_link(d):
+    return next((person_url(v) for v in d.values() if person_url(v)), "")
+
+
+def people_entries(value):
+    """The entries under a people key (authors, inventors, members, ...): names, or dicts with a name."""
+    people = []
+    for e in value if isinstance(value, list) else [value]:
+        if isinstance(e, str) and e.strip():
+            people.append({"name": e.strip(), "link": "", "headline": ""})
+        elif isinstance(e, dict) and entry_name(e):
+            link = entry_link(e)
+            org_link = any(isinstance(v, str) and re.search(r"linkedin\.com/(company|school|showcase)/", v, re.I)
+                           for v in e.values())
+            if link or not org_link:                   # a dict whose only link is a company page is not a person
+                people.append({"name": entry_name(e), "link": link,
+                               "headline": first_text(e, CFG["walker_headline_keys"])})
+    return people
+
+
+def walk_people(node, is_item=False):
+    """Generic walker: ONLY people come out of an item. A person is
+      (b) an entry in a list under a people key (authors, coAuthors, inventors, members, recipients, ...), or
+      (c) any dict that holds a /in/ or /pub/ LinkedIn URL and a name.
+    Never: anything under company/organization/publisher/issuer/school/institution/associated*/logo keys,
+    or the item's own title/name (is_item=True for the publication/patent/project/honor dict itself)."""
     people = []
     if isinstance(node, list):
         for x in node:
-            people += walk_people(x, in_people_list)
+            people += walk_people(x)
     elif isinstance(node, dict):
-        person = dict_person(node, in_people_list, is_item)
-        if person:
-            people.append(person)
+        if not is_item and entry_link(node) and entry_name(node):
+            people.append({"name": entry_name(node), "link": entry_link(node),
+                           "headline": first_text(node, CFG["walker_headline_keys"])})
         for k, v in node.items():
             if re.search(CFG["walker_skip_key_regex"], k, re.I):
-                continue                               # company, organization, publisher, issuer, school, logo ...
-            people_key = bool(re.search(CFG["walker_people_list_key_regex"], k, re.I))
-            if people_key and isinstance(v, list) and v and all(isinstance(x, str) for x in v):
-                people += [{"name": x.strip(), "link": "", "headline": ""} for x in v if x.strip()]
+                continue
+            if re.search(CFG["walker_people_list_key_regex"], k, re.I):
+                people += people_entries(v)
             elif isinstance(v, (dict, list)):
-                people += walk_people(v, people_key)
+                people += walk_people(v)
     return people
 
 
@@ -1131,7 +1219,10 @@ def extract_warm_paths(dm, profile, evidence):
                 people = [{"name": item["givenBy"].strip(), "link": normalize_linkedin(as_text(item.get("givenByLink"))),
                            "headline": as_text(item.get("givenByHeadline"))}]
             else:
-                this_type, people = rtype, walk_people(item, in_people_list=is_rec, is_item=not is_rec)
+                # (a) is above: a recommendation's givenTo / givenBy. Everything else goes through the walker,
+                # and its names must look like a person.
+                this_type = rtype
+                people = [p for p in walk_people(item, is_item=not is_rec) if looks_like_person(p["name"])]
             if is_rec:
                 ctx["title"] = ""
                 ctx["date"] = as_text(item.get("givenAt")) or ctx["date"]
@@ -1273,7 +1364,7 @@ def settle_carry(state, job):
 def reset_stage(state, job):
     """Fresh counters for the stage the job now stands on."""
     settle_carry(state, job)
-    job.update(attempt=1, stuck_retries=0, error_retries=0, not_before=0.0, monid_run_id=None, input=None)
+    job.update(attempt=1, tries=0, not_before=0.0, monid_run_id=None, input=None)
 
 
 def advance(state, job, real=True):
@@ -1413,50 +1504,64 @@ def send_batch(state, batch):
     return [f.result() for f in futures]
 
 
+def next_action(job, outcome, charged):
+    """THE ONE PAID CALL RULE, all of it. A request (one task on one tool) is made once. It may be made a
+    second time only if the first try got no reply (stuck) or was not charged. Never a third time.
+      rate_limit      a rate limit is not a try: wait, then send again with a new key
+      wallet          402 / BLOCKED is not a try: pause everything until a person decides
+      parse           an ok reply is final: parse it, never call again
+      next_tool       charged, or the tool can't give this output, or two tries are used up
+      retry_same_key  no reply: 60 s later poll the runId, or re-POST the SAME key (Monid dedupes, one charge)
+      retry_new_key   a failed, uncharged reply: 60 s later one more try with a NEW key"""
+    if outcome == "rate_limited":
+        return "rate_limit"
+    if outcome == "wallet":
+        return "wallet"
+    if outcome == "ok":
+        return "parse"
+    if charged or outcome == "cant" or job["tries"] >= CFG["max_tries"]:
+        return "next_tool"
+    return "retry_same_key" if outcome == "stuck" else "retry_new_key"
+
+
 def process_result(state, call, res, counts):
-    """Settle the cost, then act on the outcome (rules 5, 7, 8, 9)."""
+    """Settle the cost, then do what next_action says (rules 5, 7, 8, 9)."""
     job, hold, outcome = call["job"], call["hold"], res["outcome"]
     now = state["clock"]()
     ref = "%s/replies.jsonl:%s" % (state["run_id"], res["line"])
     counts[outcome] = counts.get(outcome, 0) + 1
-    will_retry_stuck = outcome == "stuck" and job["stuck_retries"] < CFG["stuck_max_retries"]
-    if will_retry_stuck:
-        cost, source = 0, "hold_carried"               # same run, same key: keep the hold until it is final
-        job["carry"] = hold
-        state["carried"] += hold
-    elif outcome == "stuck":
-        cost, source = hold, "hold"
+    if outcome not in ("rate_limited", "wallet"):
+        job["tries"] += 1
+    if outcome == "stuck":                             # no reply, so no receipt
+        action = next_action(job, outcome, False)
+        cost, source = (0, "hold_carried") if action == "retry_same_key" else (hold, "hold")
+        if action == "retry_same_key":                 # same run, same key: keep the hold until it is final
+            job["carry"] = hold
+            state["carried"] += hold
     else:
         cost, source = reply_cost(res, hold, outcome)
+        action = next_action(job, outcome, cost > 0)
     state["spent"] += cost
     state["ledger"].writerow([now_iso(), state["run_id"], call["batch"], call["task_id"], call["tool"],
                               call["provider"], call["endpoint"], call["idempotency_key"],
                               res["monid_run_id"] or "", outcome, "%.6f" % usd(hold), "%.6f" % usd(cost), source,
                               "%.6f" % usd(state["spent"])])
-    if isinstance(res["body"], (dict, list)):
+    if isinstance(res["body"], (dict, list)) and outcome != "rate_limited":
         index_people(state, res["body"])               # rule 4: every reply feeds the people index
 
-    if outcome == "ok":
+    if action == "parse":
         state["cache"][call["request_key"]] = (res["body"], ref)
         apply_ok(state, job, res["body"], ref)
-    elif outcome == "cant":                            # the tool can't give this output: next tool
+    elif action == "next_tool":
         advance(state, job)
-    elif outcome == "error":                           # retry once after 60 s with a NEW idempotency key
-        if job["error_retries"] < CFG["error_max_retries"]:
-            job["error_retries"] += 1
-            job["attempt"] += 1
-            job["monid_run_id"] = None
-            job["not_before"] = now + CFG["error_retry_wait_s"]
-        else:
-            advance(state, job)
-    elif outcome == "stuck":                           # retry 60 s later: poll the runId, or re-POST the SAME key
-        if will_retry_stuck:
-            job["stuck_retries"] += 1
-            job["monid_run_id"] = res["monid_run_id"]
-            job["not_before"] = now + CFG["stuck_retry_wait_s"]
-        else:
-            advance(state, job)
-    elif outcome == "rate_limited":                    # the task stays on this tool and runs after the break
+    elif action == "retry_same_key":
+        job["monid_run_id"] = res["monid_run_id"]
+        job["not_before"] = now + CFG["retry_wait_s"]
+    elif action == "retry_new_key":
+        job["attempt"] += 1
+        job["monid_run_id"] = None
+        job["not_before"] = now + CFG["retry_wait_s"]
+    elif action == "rate_limit":                       # the task stays on this tool and runs after the break
         job["attempt"] += 1                            # NEW key: the same key would replay the stored 429 forever
         job["monid_run_id"] = None
         retry_after = res["retry_after"]
@@ -1465,8 +1570,8 @@ def process_result(state, call, res, counts):
         else:
             wait = (CFG["rate_limit_default_s"] if retry_after is None else retry_after) + CFG["rate_limit_extra_s"]
             state["paused_until"][call["tool_key"]] = max(state["paused_until"].get(call["tool_key"], 0.0), now + wait)
-    elif outcome == "wallet":                          # 402 / BLOCKED: pause ALL new calls until a person decides
-        job["attempt"] += 1                            # NEW key for the retry after "resume"
+    elif action == "wallet":                           # 402 / BLOCKED: pause ALL new calls until a person decides
+        job["attempt"] += 1                            # NEW key for the try after "resume"
         job["monid_run_id"] = None
         need_decision(state, "wallet", "wallet", None)
 

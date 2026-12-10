@@ -5,8 +5,10 @@ disagree, the code is wrong.
 
 ## Goal
 
-Input: a CSV/TSV of ~250 UK companies, columns exactly
-`Company name`, `Domain`, `Industry`, `UK HQ city`.
+Input: a CSV/TSV (or `.xlsx` when `openpyxl` can be imported) of ~250 UK companies. Needed
+columns: the company name (`Account` or `Company name`) and `Domain`. Any other columns
+(`Industry`, `UK HQ city`, `Employees`, intent data, ...) are kept as they are: every input column
+is carried through to `buyers_final.csv`, unchanged, under its original header.
 
 Output (two files per run):
 1. `buyers_final.csv`: up to 3 decision makers per company, ranked top-down
@@ -21,7 +23,12 @@ All calls go through Monid: `POST https://api.monid.ai/v1/run` and, for async
 runs, `GET https://api.monid.ai/v1/runs/{runId}`. If env `MONID_API_KEY` is set,
 send `Authorization: Bearer <key>`; otherwise send no auth header (a proxy
 injects it). Use only the Python standard library (urllib, threading,
-concurrent.futures, json, csv, hashlib, re, ssl). Python 3.11+.
+concurrent.futures, json, csv, hashlib, re, ssl, base64). Python 3.11+. (`openpyxl` is optional,
+only for `.xlsx` input.)
+
+Time is used for three things only: the bell (`--minutes`: no new batch after it), the tool
+timeout (no reply by then = stuck, retried 60 s later) and rate-limit breaks. Nothing else plans,
+orders, shortens or skips work by time or by tool speed.
 
 ## Decision-maker titles (ranking order, top first)
 
@@ -76,24 +83,32 @@ tool only when the current tool cannot give the exact output (see Errors).
 
 ### Step 1: company → company LinkedIn URL
 
-1a. `outbound.dev` `/companies/resolve` (free)
+The website (Domain) is the base of step 1.
+
+1a. `outbound.dev` `/companies/resolve` (free), by domain, always first
     input: `{"body": {"domain": "<Domain>"}}`
     accept if `output.status == "found"` and `name_match(output.company.name, Company name)`.
+    The name check is a guard and is never waived: even when `output.company.domain` equals the
+    input Domain, a result whose name does not match is rejected (tesco.com once resolved to
+    "F&F Clothing store").
     company LinkedIn = `output.company.linkedinUrl` (normalize, below).
 1b. `outbound.dev` `/companies/resolve`
     input: `{"body": {"name": "<Company name>"}}`
     accept if found and (`same_domain(output.company.domain, Domain)` or name_match).
 1c. `mrscraper` `/serp/google` ($0.001)
-    input: `{"body": {"query": "<Company name> site:linkedin.com/company", "region": "gb", "language": "en"}}`
-    take the first `output.organic[]` whose `link` matches
-    `linkedin\.com/company/([^/?#]+)` and whose `title` name_matches. URL becomes
+    input: `{"body": {"query": "\"<Domain>\" site:linkedin.com/company", "region": "gb", "language": "en"}}`
+    (the domain in quotes, not the name; skipped when there is no domain)
+    take the first `output.organic[]` whose `link` is a `linkedin.com/company/` page and whose
+    `title` name_matches OR whose `description` contains the domain. URL becomes
     `https://www.linkedin.com/company/<slug>`.
 If all fail: step 1 = failed. The company still goes to step 2 using its domain.
 
-`name_match(a, b)`: lowercase; replace `&` with `and`; strip punctuation; drop
-the tokens {ltd, limited, plc, llp, group, holdings, uk, the, co, company, inc,
-international, services}. True if either normalized string contains the other,
-or token Jaccard >= 0.5.
+`name_match(a, b)`: lowercase; replace `&` with `and`; drop a possessive `'s`; strip punctuation;
+drop the tokens {ltd, limited, plc, llp, group, holdings, uk, the, co, company, inc,
+international, services}; drop a final plural `s` from tokens longer than 3 letters. True if the
+tokens of one name appear, whole and in order, inside the other (token-sequence containment,
+never a character substring: "EE" does not match "Three UK", "Boots" does not match "Bootstrap
+Labs", "BT Group" matches "BT", "Sainsbury's" matches "J Sainsbury plc"), or token Jaccard >= 0.5.
 `same_domain`: compare registrable domains after stripping scheme, `www.` and path.
 
 ### Step 2: company → decision makers (top 3)
@@ -108,7 +123,8 @@ tier just searched, stop: the remaining tiers can't outrank them.
     input: `{"body": {"company": <C>, "filters": {"keywords": <KW[tier]>, "job_title_levels": <LV[tier]>}, "limit": 25}}`
     where `<C>` = `{"linkedinUrl": "<step1 url>"}` if step 1 succeeded, else
     `{"domain": "<Domain>", "name": "<Company name>"}`.
-    Omit `job_title_levels` for tier 1.
+    Omit `job_title_levels` for tier 1. An empty domain or name is left out of `<C>`, never sent
+    as `""`; if nothing is left, 2a is skipped.
     `KW[1]` = ["privacy","data protection","dpo","data protection officer"]
     `KW[2]` = ["privacy engineering","grc","governance risk","risk and compliance","ciso","chief information security","information security","cyber security","it director","chief information officer","cio","cto","chief technology officer"]
     `KW[3]` = ["head of digital","digital director","marketing operations","martech","marketing technology","ecommerce","e-commerce","ai governance","responsible ai","chief data officer","general counsel","chief legal officer","head of legal"]
@@ -121,7 +137,9 @@ tier just searched, stop: the remaining tiers can't outrank them.
     If `output.status != "found"` or the reply errors, tier result = empty and
     the fallback below applies.
 2b. Fallback, only for a company where 2a gave zero family-matched candidates
-    after all 3 tiers (or 2a errored for every tier): `anyapi`
+    after all 3 tiers (or 2a errored for every tier). 2b runs only after EVERY 2a tier has a real
+    reply or a real error. A pause, a rate limit or a pending decision on 2a is never a reason to
+    use 2b; a task waiting on a paused 2a tool waits. `anyapi`
     `/linkedin.search_leads` ($0.06), one call per tier, same stop rule:
     input: `{"body": {"query": <Q[tier]>, "currentCompanies": ["<Company name with commas removed>"], "max_cost_usd": 0.06}}`
     `Q[1]` = `privacy OR "data protection" OR DPO`
@@ -144,6 +162,8 @@ for `firstName`/`lastName`; no warm-path names are taken from it at this point.)
     input: `{"body": {"profileScraperMode": "Full", "firstName": F, "lastName": L, "currentCompanies": ["<company linkedin https URL>"], "strictSearch": true, "maxItems": 3}}`
     Skip 3a if no company LinkedIn URL.
 3b. Same without `currentCompanies`, `"maxItems": 5`.
+    A DM with no LinkedIn URL skips 3a, 3b, 3c and 3d: no result could be matched to them, so
+    nothing is paid for. Step 3 is then `failed` (DM row, no warm paths).
     In 3a/3b, the DM's LinkedIn URL decides which result is them:
     `slug(result.linkedinUrl) == slug(dm.linkedin_url)` or
     `result.publicIdentifier == slug(dm.linkedin_url)`. If the DM URL is a
@@ -175,13 +195,22 @@ the tool returns): `givenRecommendations`, `receivedRecommendations`,
   `issued`, `published`), publisher/issuer, description, url, plus the whole
   item as compact JSON in `item_extra`.
 
-Generic walker: recurse through the item. A dict is a person if it has a name
-key (`name`, `fullName`, `full_name`, `givenTo`, `givenBy`, `author`,
-`firstName`+`lastName`). Its link is any string value in that dict containing
-`linkedin.com/in/`. Also, list-of-strings values under keys matching
-`author|inventor|member|contributor|team|people|recipient|collaborator` are
-people with no link. Never emit the DM themselves (same slug, or same
-normalized full name). Dedupe per (DM, relationship_type, person, item_title).
+Generic walker: recurse through the item and emit ONLY people. A person is:
+(a) a recommendation's `givenTo` / `givenBy`;
+(b) an entry in a list under a people key (key matching
+    `author|inventor|member|contributor|collaborator|recipient|people`, e.g. authors, coAuthors,
+    inventors, coInventors, members, teamMembers, contributors, collaborators, recipients,
+    people): a name string, or a dict with `name` / `fullName` / `full_name` /
+    `firstName`+`lastName`;
+(c) any dict that holds a `/in/` or `/pub/` LinkedIn URL and a name.
+Never a person: anything under a key matching
+`company|organi[sz]ation|publisher|issuer|school|logo|associated|institution`, a dict whose only
+LinkedIn link is `/company/`, `/school/` or `/showcase/`, or the item's own title/name.
+Names from (b) and (c) must look like a person: 2-5 words, no digits, not all capitals, and none
+of the words Ltd, Limited, plc, Inc, LLC, Group, University, Institute, Association, Council,
+Awards, Society, Press, Journal, IEEE, Foundation, Company, Corporation, Bank, Agency, Partners.
+A person's link is the `/in/` or `/pub/` URL in their own dict. Never emit the DM themselves
+(same slug, or same normalized full name). Dedupe per (DM, relationship_type, person, item_title).
 
 ### Step 4: resolve LinkedIn URLs for warm-path people without one
 
@@ -195,14 +224,18 @@ Then the paid chain, in this order, stopping at the first confident match. "Ctx"
 = company/organization words from the person's headline, or else the DM's
 company name. Confident = the result's name equals the person's name
 (normalized) AND (only one such result OR the result's headline/text shares a
-non-stopword token with Ctx).
+non-stopword token with Ctx). Name tests are exact: normalized full-name equality, never
+"starts with" or a substring. For a SERP title "Name - Role - Company | LinkedIn" the name part is
+compared; in a fetched page, a piece of the text next to the link (link text, line, sentence part)
+must BE the name.
 
 4a. `apify` `/harvestapi/linkedin-profile-search-by-name`
     `{"body": {"profileScraperMode": "Short", "firstName": F, "lastName": L, "strictSearch": true, "maxItems": 3}}`
 4b. `litescrape` `/web/fetch` ($0.00015)
     `{"body": {"url": "https://html.duckduckgo.com/html/?q=<urlencoded: \"<Full Name>\" <Ctx> site:linkedin.com/in>"}, "queryParams": {"timeout": 50}}`
-    Parse every `linkedin.com/in/<slug>` URL in the returned content; the link
-    text or nearby text must contain the full name.
+    Parse every LinkedIn person URL in the returned content (URL-decoded; DuckDuckGo `uddg=` and
+    Bing `u=` redirect wrappers opened); a piece of the link text or nearby text must be the full
+    name.
 4c. `anyapi` `/linkedin.search_leads` ($0.06)
     `{"body": {"query": "<Full Name>", "firstNames": [F], "lastNames": [L], "max_cost_usd": 0.06}}`
 4d. `mrscraper` `/serp/google` ($0.001)
@@ -215,12 +248,24 @@ non-stopword token with Ctx).
     `{"body": {"url": "https://www.bing.com/search?q=<urlencoded: \"<Full Name>\" <Ctx> site:linkedin.com/in>", "markdown_view": true}}`
     Parse `linkedin.com/in/` URLs with the name nearby.
 If all fail: the person stays in warm_paths.csv with an empty URL and
-`connection_linkedin_source = "unresolved"`.
+`connection_linkedin_source = "unresolved"`. If step 4 did not finish for a person (bell, pause,
+decision) the source is `not_finished`; if the spend cap stopped it, `cap_reached`.
 
-LinkedIn URL normalization: lowercase host, `https://www.linkedin.com/in/<slug>`
-(or `/company/<slug>`), strip query, fragment and trailing slash, accept
-`uk.linkedin.com` etc. and bare `linkedin.com/in/x`. `slug()` returns the
-last path segment, URL-decoded and lowercased (keep member-id slugs as they are).
+LinkedIn URLs: ONE regex, used everywhere.
+- scheme optional (`https://`, `http://` or none); host `linkedin.com`, `www.`, `m.`, `mobile.`
+  or any 2-letter country subdomain (`uk.`, `de.`, `ca.` ...). A bare path (`/in/x`) is accepted
+  when it is the whole value.
+- person paths: `/in/<slug>` and the old `/pub/<name>/<a>/<b>/<c>` (kept whole as the person key).
+- company paths: `/company/<slug>`, `/showcase/<slug>`, `/school/<slug>`.
+- the text is URL-decoded first (so `https%3A%2F%2Fuk.linkedin.com%2Fin%2Fname` and
+  percent-encoded UTF-8 slugs work) and DuckDuckGo `uddg=` / Bing `u=a1<base64>` wrappers are opened.
+- slug characters: letters, digits, hyphen, underscore. The slug ends at the first other
+  character (`/ ? # & ; = " ' < > )`, whitespace, or the end). Trailing segments such as `/en`
+  or `/?originalSubdomain=uk` are dropped.
+Normalized form: `https://www.linkedin.com/in/<slug>` (lowercase, decoded; member ids such as
+`ACwAAA...` / `ACoAAA...` keep their case), `https://www.linkedin.com/pub/<name>/<a>/<b>/<c>`,
+or `https://www.linkedin.com/company/<slug>`. `slug()` returns the part after `/in/`, `/pub/`
+or `/company/`.
 
 ## Call engine rules (strict)
 
@@ -231,84 +276,126 @@ last path segment, URL-decoded and lowercased (keep member-id slugs as they are)
    timed out, then builds the next batch. Polls of async runs
    (`GET /v1/runs/{id}`) happen inside the same call's thread, so at most 600
    HTTP connections are open at once. Polls are not new calls and cost nothing.
+   Batch building does no time planning: a task is in if it is ready, fits in the 600 and fits
+   under the cap.
 2. **Raw replies are never dropped.** Before sending, append the request line to
-   `runs/<run_id>/requests.jsonl`. When a reply (or timeout, or error) arrives,
-   append it to `runs/<run_id>/replies.jsonl`, then flush and fsync, BEFORE any
-   parsing. Each line holds: ts, run_id, task_id, item_id, step, tool, provider,
-   endpoint, idempotency_key, request input, http_status, Retry-After header,
-   monid runId, final response JSON (or raw text), outcome. Raw files are only
-   appended, never rewritten or deleted.
+   `runs/<run_id>/requests.jsonl`. Every HTTP response is appended to
+   `runs/<run_id>/replies.jsonl` as RAW TEXT (bytes decoded as UTF-8 with replacement), then
+   flushed and fsync'd, BEFORE it is JSON-decoded or classified. Line kinds:
+   - `reply`: the response to a POST. `poll`: a 202 accepted body, and everything a poll
+     returned (final reply, 429, error). Fields: ts, run_id, kind, batch, task_id, item_id, step,
+     stage, tool, provider, endpoint, idempotency_key, request_key, request input, http_status,
+     Retry-After header, monid runId, response (raw text), error.
+   - `outcome`: one per call, written when the call is over: the same ids plus outcome,
+     monid runId, retry_after, error and `reply_line` (the line number of the final raw reply,
+     null when there was none).
+   `ledger.csv` is flushed and fsync'd after every batch. Raw files are only appended, never
+   rewritten or deleted.
 3. **Raw cache (no waiting when output exists).** On start, read every
    `runs/*/replies.jsonl`. Index each successful reply (outcome `ok`) by
    `request_key = sha256(provider + endpoint + canonical JSON of input)`. A task
    whose request_key is in the cache uses the cached reply: no call, cost 0, and
-   it doesn't count toward the 600.
+   it doesn't count toward the 600. `is_rate_limited` (rule 8) is run again on every cached
+   reply at start and the ones that match are dropped, so an old bad reply is never reused.
+   Successful replies of the current run join the cache too. If a stuck call's task later gets
+   its output from the cache, its reserved hold is settled (booked as spent, ledger row
+   `stuck_settled`), never left reserved.
 4. **Raw-reply people index** (for step 4-raw): walk every reply JSON (cache and
-   new). For every dict holding a string with `linkedin.com/in/`, index
+   new; not rate-limited replies). For every dict holding a value that is a LinkedIn person URL, index
    normalized-name → URL for each name-ish value in the same dict (`name`,
    `fullName`, `full_name`, `givenTo`, `givenBy`, `title` of a SERP result,
    `firstName`+`lastName`, `first_name`+`last_name`), storing a short context
    string (headline/title/description, first 200 chars).
 5. **Spend cap** (`--cap`, dollars). Each tool has a hold (worst-case cost per
    call, in config). A call goes into a batch only if
-   `spent + held_in_batch + hold <= cap`. Every run request sends
+   `spent + carried + held_in_batch + hold <= cap`, where `carried` is the holds of stuck calls
+   still waiting for their second try. Every run request sends
    `"maxCost": hold`. After a reply, actual cost = `billing.reportedCost` (value
-   converted from unit MICRO_DOLLAR / CENT / DOLLAR), else `cost.value`, else
-   the hold (conservative). Ledger line per call to `runs/<run_id>/ledger.csv`.
-   The Monid wallet is never read.
+   converted from unit MICRO_DOLLAR / CENT / DOLLAR), else `cost.value`; with no receipt: 0 for
+   a rate-limited or wallet/BLOCKED reply and for an Error reply with no runId (no run exists),
+   else the hold (conservative). Ledger line per call to `runs/<run_id>/ledger.csv`.
+   The Monid wallet is never read. The summary reports carried holds separately from spent.
+   **cap_reached:** when `spent + hold > cap` for an item's next call, the call can never fit:
+   the item's step is marked `cap_reached` (shown in the notes / the connection source) and no
+   more calls are built for that item. Nothing is parked silently; the run ends normally when
+   nothing more fits.
 6. **Time bell** (`--minutes`). After the deadline no new batch starts. A batch in
    flight always finishes (the engine never abandons calls in flight). Then the
    final files are written. Final files are also rewritten after every batch,
    so a file is always there.
-7. **Stuck calls.** Each tool has an expected reply time (timeout, in config).
-   If a call has no final reply by then, it's marked `stuck` and retried 60 s
-   later. If the POST returned a Monid runId, the retry only polls that runId;
-   otherwise it re-POSTs with the SAME `idempotency-key`, so Monid returns the
-   same run and charges nothing twice. After 2 stuck retries the tool counts as
-   failed for that task, and the task moves to the next tool.
-8. **Rate limits.** A 429 from Monid (`Retry-After` header) or from the provider
-   (`providerResponse.httpStatus == 429`, `output.retryAfterSeconds`, or the
-   error body) pauses that tool (provider+endpoint) for `retry_after + 60` s;
+7. **One paid call, and stuck calls.** Each request (one task on one tool) is made ONCE. It may
+   be made a second time only if the first try got no reply (stuck) or was not charged. Never a
+   third time: after two tries the task moves to the next tool. A reply that was charged
+   (cost > 0) is final, whatever it contains: it is never re-called. The whole rule is one
+   function, `next_action(job, outcome, charged)`.
+   - Stuck = no final reply by the tool's timeout (in config; the timeout covers the whole call,
+     connect + send + read), or the connection broke. The second try runs 60 s later: if the POST
+     returned a Monid runId it only polls that runId; otherwise it re-POSTs with the SAME
+     `idempotency-key`, so Monid returns the same run and charges nothing twice. The hold of a
+     stuck call stays reserved against the cap until then. A second stuck try books the hold.
+   - A reply that says the run failed (5xx, `FAILED`, `TIMED_OUT`/408) and was not charged gets
+     one more try 60 s later with a NEW key.
+   - Rate limits and wallet stops (rules 8, 9) are not tries.
+8. **Rate limits.** `is_rate_limited(reply)` is run on EVERY reply before the ok branch. It is
+   true if ANY of: HTTP 429; `providerResponse.httpStatus == 429`; `errorCode == RATE_LIMITED`;
+   a key named `retryAfter` / `retryAfterSeconds` / `retry_after` anywhere in the output;
+   `output.status` or the error text matching
+   `(?i)rate.?limit|too many requests|quota exceeded|throttl`. Such a reply is never data, never
+   cached, never booked at the hold, and does not count as a try. It pauses that tool
+   (provider+endpoint) for `retry_after + 60` s;
    with no number given, 60 + 60 s. The task stays on that tool and runs after
-   the break. If `retry_after > 300` s: the tool is paused until a decision,
+   the break with a NEW idempotency key (the same key would make Monid replay the stored 429).
+   If `retry_after > 300` s: the tool is paused until a decision,
    `runs/<run_id>/needs_decision.json` is written (tool, retry_after, time,
    queued task count), and a line is printed to stdout starting
-   `NEEDS_DECISION`. Meanwhile, tasks whose step has a next tool switch to it.
+   `NEEDS_DECISION`. Meanwhile, tasks whose step has a next tool switch to it,
+   but never into a fallback whose precondition is not met (2b): those tasks wait.
    The engine keeps running. The decision is read from
    `runs/<run_id>/decisions/<provider>__<endpoint-slug>.json`, with
    `{"action": "resume"}` or `{"action": "skip"}` (skip = treat the tool as failed
    for this run).
 9. **Other errors.**
-   - 402 or `WALLET_INSUFFICIENT_FUNDS`: pause ALL new calls, write
-     needs_decision (tool `wallet`), keep finishing the batch in flight.
-     `{"action":"resume"}` in `decisions/wallet.json` resumes.
-   - 400 (incl. `MAX_COST_EXCEEDED`), 404, 410, 422, `status == BLOCKED`, or a
+   - 402, `WALLET_INSUFFICIENT_FUNDS` or `status == BLOCKED` (a workspace budget / wallet
+     control refused the run): pause ALL new calls, write needs_decision (tool `wallet`), keep
+     finishing the batch in flight. It does not cascade through the tools.
+     `{"action":"resume"}` in `decisions/wallet.json` resumes; the task retries with a new key.
+   - 400 (incl. `MAX_COST_EXCEEDED`), 404, 410, 422, or a
      provider 4xx other than 429: the tool can't give this output, so move to the
      next tool.
-   - 5xx, `FAILED`, `TIMED_OUT`/408, network error: retry the same tool once after
-     60 s with a NEW idempotency key, then move to the next tool.
+   - 5xx, `FAILED`, `TIMED_OUT`/408: if the reply was not charged, one more try on the same tool
+     after 60 s with a NEW idempotency key, then the next tool (rule 7). A network error is
+     "no reply": one more try with the SAME key (rule 7).
    - A chain that runs out of tools ends that step as `failed` for that item. The
      item still goes on where it can (step 1 fail leads to step 2 by domain;
      step 3 fail leads to the DM row with no warm paths).
 10. **Async runs.** A 202 reply holds `runId`. Poll `GET /v1/runs/{runId}` every
-    5 s until status is in {COMPLETED, FAILED, BLOCKED, STOPPED, TIMED_OUT} or
-    the tool timeout ends. A 429 on a poll means wait `Retry-After` and keep
-    polling (no new charge).
+    10 s (the Monid gateway allows about 300 requests per 31 s) until status is in
+    {COMPLETED, FAILED, BLOCKED, STOPPED, TIMED_OUT} or the tool timeout ends. The timeout counts
+    from the POST. A 429 on a poll means wait `Retry-After` and keep polling (no new charge);
+    that wait is added to the timeout, so gateway 429s on polls never make a run "stuck".
+    A failed poll is logged and polling goes on.
 11. **Idempotency.** Every POST sends header
-    `idempotency-key: <run_id>:<task_id>:<attempt>` and `"tag": "<run_id>"` in
-    the body. `attempt` changes only on the "new key" retries in rule 9.
+    `idempotency-key: <run_id>:<start_nonce>:<task_id>:<attempt>` and `"tag": "<run_id>"` in
+    the body. `start_nonce` is fixed per process start, so keys never collide when a `--run-id`
+    is reused. `attempt` changes on every "new key" retry: after an uncharged failure (rule 7),
+    after a rate limit (rule 8) and after a wallet resume (rule 9). A stuck call keeps its key.
 12. **Code lock.** `engine.py run` refuses to start unless
     `sha256(engine.py bytes + config.json bytes)` equals the hash in `APPROVED`.
     `engine.py approve` writes that hash. Only a person approves: agents run
     `approve` only after the user approves in chat. While running, the engine
-    holds `engine.lock` (pid, run_id, start time). It refuses to start if a live
-    pid holds the lock, and removes the lock on exit. A PreToolUse hook in
-    `.claude/settings.json` denies Edit/Write to `engine.py`, `config.json`,
-    `APPROVED` while `engine.lock` exists.
+    holds `engine.lock` (pid, run_id, start time), created with `O_CREAT|O_EXCL`. It refuses to
+    start if a live pid holds the lock, and removes the lock on exit (in a `finally`, also when
+    the engine raises). The signal handlers are installed before the lock is taken. A PreToolUse
+    hook in `.claude/settings.json` denies Edit/Write/NotebookEdit to `engine.py`, `config.json`,
+    `APPROVED` while `engine.lock` exists, and denies Bash commands that name one of those files
+    together with a write, delete or approve (`sed -i`, `>`, `>>`, `tee`, `mv`, `cp`, `rm`,
+    `truncate`, `git checkout/restore/stash`, `engine.py approve`, `open(..., 'w')`). Reading
+    stays allowed.
 13. **Never stop mid-flight.** SIGINT/SIGTERM set a flag: no new batch, finish
     the batch in flight, write the files, release the lock, exit.
 14. **Progress.** After each batch, print one line: batch n, calls, ok/failed/
-    stuck/rate-limited, spent $, held $, time left, items per step state.
+    stuck/rate-limited, spent $, held $ (carried holds), elapsed time, items per step state.
+    No ETA and no "time left".
     Also write `runs/<run_id>/status.json`.
 
 ## Files
@@ -331,18 +418,21 @@ CLI:
 
 ## Output columns
 
-`buyers_final.csv`: run_id, company_name, domain, industry, uk_hq_city,
+`buyers_final.csv`: run_id, then EVERY input column unchanged under its original header
+(`Account`, `Domain`, `Industry`, `UK HQ city`, `Employees`, ...), then
 company_linkedin_url, company_linkedin_source, dm_rank (1-3), tier,
 tier_name, title_family, dm_full_name, dm_first_name, dm_last_name, dm_title,
 dm_linkedin_url, dm_location, dm_headline, dm_summary, dm_found_by,
-profile_found_by, warm_path_count, notes. A company with no DM found still
-gets one row with blank DM fields and a note saying why.
+profile_found_by, warm_path_count, notes. Rows are in input order, then dm_rank. A company with
+no DM found still gets one row with blank DM fields and a note saying why (including
+`step N cap_reached` and `step N not finished`).
 
 `warm_paths.csv`: run_id, company_name, company_linkedin_url, dm_rank,
-dm_full_name, dm_title, dm_linkedin_url, relationship_type, relationship,
+dm_full_name, dm_title, dm_linkedin_url, relationship_type, relationship
 (plain sentence), connection_full_name, connection_headline,
 connection_linkedin_url, connection_linkedin_source (profile_link | raw_reply |
-apify | litescrape | anyapi | mrscraper | everyinfra | dataforseo | unresolved),
+apify | litescrape | anyapi | mrscraper | everyinfra | dataforseo | unresolved |
+not_finished | cap_reached),
 item_section, item_title, item_date, item_publisher_or_issuer,
 item_description (full, untruncated), item_url, item_extra (compact JSON),
 evidence (replies.jsonl line ref of the reply it came from).

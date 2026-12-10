@@ -3,7 +3,10 @@
 Every name, company and URL below is made up. The reply shapes copy the real Monid shapes
 (outbound.dev resolve/people, apify harvestapi run, mrscraper serp, Monid Error, 202 RunAccepted).
 """
+import argparse
+import contextlib
 import csv
+import io
 import json
 import os
 import signal
@@ -406,7 +409,8 @@ class CostAndOutcomeTests(unittest.TestCase):
                          (8000, "cost"))
         self.assertEqual(engine.reply_cost(self.res(200, {"runId": "r", "status": "COMPLETED"}), 24000),
                          (24000, "hold"))                                   # no receipt: the hold, conservative
-        self.assertEqual(engine.reply_cost(self.res(503, {"code": 503}), 24000), (24000, "hold"))
+        self.assertEqual(engine.reply_cost(self.res(503, {"code": 503}), 24000), (0, "no_run"))   # Error, no runId
+        self.assertEqual(engine.reply_cost(self.res(500, {"runId": "r", "status": "FAILED"}), 24000), (24000, "hold"))
         self.assertEqual(engine.reply_cost(self.res(400, {"code": 400, "errorCode": "MAX_COST_EXCEEDED"}), 24000),
                          (0, "no_run"))
         # a rate-limited run body with no receipt is never booked at the hold; with a receipt, the receipt
@@ -431,7 +435,7 @@ class CostAndOutcomeTests(unittest.TestCase):
             self.assertEqual(c(s, {"code": s}), "error")
         self.assertEqual(c(200, {"runId": "r", "status": "FAILED"}), "error")
         self.assertEqual(c(408, {"runId": "r", "status": "TIMED_OUT"}), "error")
-        self.assertEqual(c(None, None, error="network: boom"), "error")
+        self.assertEqual(c(None, None, error="no reply: boom"), "stuck")   # no reply: same key, one more try
         self.assertEqual(c(None, None, error="timeout"), "stuck")
         self.assertEqual(engine.classify(self.res(429, {"code": 429}, {"Retry-After": "30"})), ("rate_limited", 30.0))
         self.assertEqual(engine.classify(self.res(429, dict(done, providerResponse={"httpStatus": 429},
@@ -442,7 +446,7 @@ class CostAndOutcomeTests(unittest.TestCase):
         self.assertEqual(engine.classify(self.res(200, dict(done, output={"retryAfterSeconds": 30}))),
                          ("rate_limited", 30.0))
         self.assertEqual(c(200, dict(done, output={"status": "rate_limited"})), "rate_limited")
-        self.assertEqual(c(200, dict(done, output={"status": "quota"})), "rate_limited")
+        self.assertEqual(c(200, dict(done, output={"status": "Quota exceeded"})), "rate_limited")
         self.assertEqual(c(200, dict(done, output={"status": "found"})), "ok")
 
 
@@ -743,7 +747,7 @@ class StuckAndErrorTests(EngineCase):
         self.assertEqual([l["outcome"] for l in self.outcomes()], ["stuck", "ok"])
         self.assertEqual(state["companies"][0]["step1"], "ok")
 
-    def test_two_stuck_retries_then_next_tool(self):
+    def test_two_stuck_tries_then_next_tool(self):
         def route(payload, key):
             if "domain" in payload["input"]["body"]:
                 raise TimeoutError("timed out")
@@ -752,10 +756,9 @@ class StuckAndErrorTests(EngineCase):
         self.fake.on(OB, RESOLVE, route)
         self.run_engine([ROW_A], cap=0.0)
         keys = self.fake.keys_for(OB, RESOLVE)
-        self.assertEqual(keys, [K("c0001.1a")] * 3 + [K("c0001.1b")])   # first try + 2 stuck retries, then 1b
+        self.assertEqual(keys, [K("c0001.1a")] * 2 + [K("c0001.1b")])   # two tries, never a third   # first try + 2 stuck retries, then 1b
         times = [p["t"] for p in self.fake.posts]
         self.assertGreaterEqual(times[1] - times[0], 60)
-        self.assertGreaterEqual(times[2] - times[1], 60)
 
     def test_stuck_async_run_is_only_polled_again(self):
         self.resolve_ok()
@@ -937,6 +940,7 @@ class RateLimitTests(EngineCase):
         self.assertEqual(n["posts_when_paused"], 2)                  # resolve + the 402; nothing sent while paused
         self.assertGreater(len(self.fake.posts), 2)                  # resumed after the decision
         self.assertNotIn("wallet", state["blocked"])
+        self.assertEqual(self.fake.keys_for(OB, PEOPLE)[:2], [K("c0001.2a.t1"), K("c0001.2a.t1", 2)])   # new key
 
 
 class BellTests(EngineCase):
@@ -994,7 +998,7 @@ class EndToEndTests(EngineCase):
         def serp(payload, key):
             q = payload["input"]["body"]["query"]
             organic = []
-            if q == "Brightwell Energy plc site:linkedin.com/company":
+            if q == '"brightwell.example" site:linkedin.com/company':
                 organic = [{"link": "https://uk.linkedin.com/company/kite-key-clothing", "title": "Kite & Key"},
                            {"link": "https://uk.linkedin.com/company/brightwell-energy?trk=x",
                             "title": "Brightwell Energy", "description": "Synthetic energy firm", "rank": 2}]
@@ -1154,7 +1158,7 @@ class EndToEndTests(EngineCase):
         self.assertEqual(by_task["c0002.2a.t2"]["input"]["body"]["filters"]["job_title_levels"],
                          ["cxo", "vp", "director", "manager", "owner", "partner"])
         self.assertEqual(by_task["c0002.1c"]["input"], {"body": {
-            "query": "Brightwell Energy plc site:linkedin.com/company", "region": "gb", "language": "en"}})
+            "query": '"brightwell.example" site:linkedin.com/company', "region": "gb", "language": "en"}})
         self.assertEqual(by_task["c0002.2b.t1"]["input"], {"body": {
             "query": 'privacy OR "data protection" OR DPO', "currentCompanies": ["Brightwell Energy plc"],
             "max_cost_usd": 0.06}})
@@ -1432,6 +1436,801 @@ class LockAndConfigTests(unittest.TestCase):
         entry = settings["hooks"]["PreToolUse"][0]
         self.assertEqual(entry["matcher"], "Edit|Write|NotebookEdit")
         self.assertIn("guard_engine.py", entry["hooks"][0]["command"])
+
+
+# ------------------------------------------------------------------ fix round 1
+
+class ReplayTests(EngineCase):
+    """The fake replays by idempotency key like Monid: a retry that must get a fresh answer needs a NEW key."""
+
+    def test_provider_429_run_body_is_retried_with_a_new_key(self):
+        n = {"calls": 0}
+
+        def route(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:                                  # HTTP 429 + the COMPLETED run body, no receipt
+                body = run_body(self.fake, OB, RESOLVE, {"retryAfterSeconds": 30}, provider_http=429)
+                del body["billing"]
+                return 429, {}, body
+            return ok(self.fake, OB, RESOLVE, resolve_out("Northwind Grocers", "northwindgrocers.co.uk",
+                                                          "northwind-grocers"))
+
+        self.fake.on(OB, RESOLVE, route)
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}))
+        state = self.run_engine([ROW_A], cap=1.0, minutes=30)
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a"), K("c0001.1a", 2)])
+        self.assertEqual(n["calls"], 2)                          # with the same key Monid would replay the 429
+        self.assertEqual(state["companies"][0]["step1"], "ok")   # the item moved on
+        self.assertGreaterEqual(self.fake.posts[1]["t"] - self.fake.posts[0]["t"], 90)
+        with open(self.path("ledger.csv"), newline="") as f:
+            first = list(csv.DictReader(f))[0]
+        self.assertEqual((first["outcome"], first["cost_usd"], first["cost_source"]),
+                         ("rate_limited", "0.000000", "no_charge"))
+
+    def test_rate_limited_people_reply_is_never_booked_at_the_hold(self):
+        n = {"calls": 0}
+
+        def people(payload, key):
+            n["calls"] += 1
+            if n["calls"] <= 3:
+                body = run_body(self.fake, OB, PEOPLE, {"retryAfterSeconds": 20}, provider_http=429)
+                del body["billing"]
+                return 429, {}, body
+            return ok(self.fake, OB, PEOPLE, {"status": "not_found"})
+
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, people)
+        state = self.run_engine([ROW_A], cap=1.0, minutes=60)
+        self.assertEqual(self.fake.keys_for(OB, PEOPLE)[:4], [K("c0001.2a.t1", a) for a in (1, 2, 3, 4)])
+        self.assertEqual(state["spent"], 0)                      # old code: 3 x $0.025 for zero real cost
+
+    def test_200_with_retry_after_seconds_is_rate_limited_and_not_cached(self):
+        n = {"calls": 0}
+
+        def people(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:                                  # provider status 200, the output says "wait"
+                return ok(self.fake, OB, PEOPLE, {"status": "rate_limited", "retryAfterSeconds": 30})
+            return ok(self.fake, OB, PEOPLE, people_out("Northwind Grocers", "northwind-grocers", [
+                person_row("Maren Holt", "Data Protection Officer", "")]))
+
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, people)
+        state = self.run_engine([ROW_A], cap=1.0, minutes=30)
+        people_outcomes = [o["outcome"] for o in self.outcomes() if o["tool"] == "ob_people"]
+        self.assertEqual(people_outcomes[:2], ["rate_limited", "ok"])
+        keys = self.fake.keys_for(OB, PEOPLE)
+        self.assertEqual(keys[:2], [K("c0001.2a.t1"), K("c0001.2a.t1", 2)])
+        self.assertEqual(state["paused_until"]["outbound.dev__companies-people"] - self.fake.posts[1]["t"], 90)
+        self.assertEqual(state["companies"][0]["dms"][0]["full_name"], "Maren Holt")
+        cached = [body for body, ref in state["cache"].values()]
+        self.assertFalse([b for b in cached if b["output"].get("retryAfterSeconds")])
+
+    def test_blocked_tool_never_switches_to_the_2b_fallback(self):
+        self.fake.on(OB, RESOLVE, lambda p, k: ok(self.fake, OB, RESOLVE, NOT_FOUND))
+        self.fake.on("mrscraper", "/serp/google", lambda p, k: ok(self.fake, "mrscraper", "/serp/google",
+                                                                  {"organic": []}, micro=1000))
+        self.fake.on(OB, PEOPLE, lambda p, k: error(429, "RATE_LIMITED", {"Retry-After": "600"}))
+        self.fake.on("anyapi", "/linkedin.search_leads", lambda p, k: ok(
+            self.fake, "anyapi", "/linkedin.search_leads", {"data": {"items": []}}, micro=60000))
+        rows = [dict(ROW_A, Account="Synthetic Co %d" % i, Domain="co%d.example" % i) for i in range(20)]
+        state = self.run_engine(rows, cap=30.0, minutes=10)
+        self.assertEqual(self.fake.keys_for("anyapi", "/linkedin.search_leads"), [])   # old code: 39 calls, $2.34
+        self.assertEqual(len(self.fake.keys_for(OB, PEOPLE)), 20)
+        self.assertEqual(state["spent"], 20 * 1000)
+        self.assertTrue(any(l.startswith("NEEDS_DECISION") for l in self.out))
+        self.assertEqual({c["step2"] for c in state["companies"]}, {"pending"})
+        _, buyers = self.table("buyers_final.csv")
+        self.assertIn("step 2 not finished", buyers[0]["notes"])
+
+    def test_2b_runs_only_after_every_2a_tier_really_answered(self):
+        n = {"calls": 0}
+
+        def people(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 2:                                  # a short break in the middle of 2a
+                return error(429, "RATE_LIMITED", {"Retry-After": "30"})
+            return ok(self.fake, OB, PEOPLE, {"status": "not_found"})
+
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, people)
+        self.fake.on("anyapi", "/linkedin.search_leads", lambda p, k: ok(
+            self.fake, "anyapi", "/linkedin.search_leads", {"data": {"items": []}}, micro=60000))
+        self.run_engine([ROW_A], cap=5.0, minutes=30)
+        order = [p["key"] for p in self.fake.posts if p["payload"]["endpoint"] != RESOLVE]
+        self.assertEqual(order, [K("c0001.2a.t1"), K("c0001.2a.t2"), K("c0001.2a.t2", 2), K("c0001.2a.t3"),
+                                 K("c0001.2b.t1"), K("c0001.2b.t2"), K("c0001.2b.t3")])
+
+    def test_blocked_run_pauses_all_calls_like_a_402(self):
+        n = {"calls": 0}
+
+        def people(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:                                  # a workspace budget / wallet control refused the run
+                body = run_body(self.fake, OB, PEOPLE, None, status="BLOCKED")
+                del body["billing"]
+                return 200, {}, dict(body, reason="Workspace budget of $5.00 reached")
+            return ok(self.fake, OB, PEOPLE, {"status": "not_found"})
+
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, people)
+        self.fake.on("anyapi", "/linkedin.search_leads", lambda p, k: ok(
+            self.fake, "anyapi", "/linkedin.search_leads", {"data": {"items": []}}))
+
+        def decide():
+            if os.path.exists(self.path("needs_decision.json")) and "posts" not in n:
+                n["posts"] = [p["key"] for p in self.fake.posts]
+                with open(os.path.join(self.runs_dir, "t1", "decisions", "wallet.json"), "w") as f:
+                    json.dump({"action": "resume"}, f)
+
+        self.clock.on_sleep = decide
+        state = self.run_engine([ROW_A], cap=5.0, minutes=30)
+        with open(self.path("needs_decision.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["tool"], "wallet")
+        self.assertEqual(n["posts"], [K("c0001.1a"), K("c0001.2a.t1")])   # no cascade through the other tools
+        self.assertEqual(self.fake.keys_for(OB, PEOPLE)[1], K("c0001.2a.t1", 2))   # resumed with a new key
+        self.assertEqual(state["spent"], 0)
+
+    def test_start_nonce_keeps_keys_apart_when_a_run_id_is_reused(self):
+        self.fake.on(OB, RESOLVE, lambda p, k: ok(self.fake, OB, RESOLVE, NOT_FOUND))
+        for nonce in ("aaa", "bbb", None):
+            engine.run_engine([ROW_A], 0.0, 600, "same", runs_dir=os.path.join(self.tmp.name, nonce or "default"),
+                              transport_fn=self.fake.transport, clock=self.clock.now, sleep=self.clock.sleep,
+                              out=self.out.append, nonce=nonce)
+        keys = [p["key"] for p in self.fake.posts]
+        self.assertEqual(keys[:4], ["same:aaa:c0001.1a:1", "same:aaa:c0001.1b:1",
+                                    "same:bbb:c0001.1a:1", "same:bbb:c0001.1b:1"])
+        self.assertEqual(keys[4], "same:%s:c0001.1a:1" % engine.START_NONCE)
+        self.assertEqual(len(set(keys)), 6)
+        self.assertTrue(engine.START_NONCE)
+
+
+class PollTests(EngineCase):
+    def one_dm(self):
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, people_out(
+            "Northwind Grocers", "northwind-grocers", [person_row("Maren Holt", "Data Protection Officer", "maren-holt-11")])))
+        return profile("Maren", "Holt", "maren-holt-11", "DPO")
+
+    def test_gateway_429_on_polls_does_not_count_toward_the_stuck_timeout(self):
+        prof = self.one_dm()
+
+        def route(payload, key):
+            run_id = self.fake.new_id()
+            limited = (429, {"Retry-After": "100"}, {"code": 429, "message": "slow down", "errorCode": "RATE_LIMITED"})
+            self.fake.runs[run_id] = [limited] * 4 + [(200, {}, apify_final(run_id, payload["input"]["body"], [prof]))]
+            return 202, {}, accepted(run_id)
+
+        self.fake.on(APIFY, BY_NAME, route)
+        t0 = self.clock.now()
+        state = self.run_engine([ROW_A], cap=1.0)
+        self.assertGreater(self.fake.gets[-1]["t"] - t0, CFG["tools"]["apify_full_co"]["timeout_s"])   # 410 s > 330 s
+        step3 = [(o["task_id"], o["outcome"]) for o in self.outcomes() if o["step"] == 3]
+        self.assertEqual(step3, [("c0001.d1.3a", "ok")])             # never "stuck", one POST, one charge
+        self.assertEqual(self.fake.keys_for(APIFY, BY_NAME), [K("c0001.d1.3a")])
+        self.assertEqual(state["spent"], 8000)
+        polls = [l for l in self.lines("replies.jsonl") if l["kind"] == "poll" and l["step"] == 3]
+        self.assertEqual([l["http_status"] for l in polls], [202, 429, 429, 429, 429, 200])   # every poll is logged
+        self.assertEqual(polls[1]["retry_after_header"], "100")
+
+    def test_poll_errors_are_logged_and_polling_goes_on(self):
+        prof = self.one_dm()
+        real = self.fake.transport
+        n = {"gets": 0}
+
+        def flaky(method, url, headers, body, timeout):
+            if method == "GET":
+                n["gets"] += 1
+                if n["gets"] == 1:
+                    raise ConnectionResetError("synthetic reset")
+            return real(method, url, headers, body, timeout)
+
+        self.fake.on(APIFY, BY_NAME, async_apify(self.fake, lambda body: [prof], polls_before_done=0))
+        self.fake.transport = flaky
+        state = self.run_engine([ROW_A], cap=1.0)
+        polls = [l for l in self.lines("replies.jsonl") if l["kind"] == "poll" and l["step"] == 3]
+        self.assertEqual([l["http_status"] for l in polls], [202, None, 200])
+        self.assertIn("ConnectionResetError", polls[1]["error"])
+        self.assertEqual(state["companies"][0]["dms"][0]["step3"], "ok")
+
+    def test_total_call_deadline_covers_the_read(self):
+        class Drip:                                                  # a reply that trickles in forever
+            def __init__(self):
+                self.t = 0.0
+
+            def read(self, n):
+                self.t += 20.0
+                return b"x"
+
+        drip = Drip()
+        with self.assertRaises(TimeoutError):
+            engine.read_by_deadline(drip, 90.0, monotonic=lambda: drip.t)
+        self.assertLessEqual(drip.t, 100.0)
+
+        class Whole:
+            def __init__(self):
+                self.parts = [b"ab", b"cd", b""]
+
+            def read(self, n):
+                return self.parts.pop(0)
+
+        self.assertEqual(engine.read_by_deadline(Whole(), 90.0, monotonic=lambda: 0.0), b"abcd")
+
+    def test_ledger_is_fsynced(self):
+        self.resolve_ok()
+        synced, real = [], os.fsync
+
+        def spy(fd):
+            try:
+                synced.append(os.path.basename(os.readlink("/proc/self/fd/%d" % fd)))
+            except OSError:
+                pass
+            return real(fd)
+
+        engine.os.fsync = spy
+        try:
+            self.run_engine([ROW_A], cap=0.0)
+        finally:
+            engine.os.fsync = real
+        if not synced:
+            self.skipTest("no /proc on this platform")
+        self.assertIn("ledger.csv", synced)
+        self.assertIn("replies.jsonl", synced)
+
+
+class StepRuleTests(EngineCase):
+    def test_dm_without_linkedin_url_costs_nothing_in_step_3(self):
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, people_out(
+            "Northwind Grocers", "northwind-grocers", [person_row("Maren Holt", "Data Protection Officer", "")])))
+        self.fake.on(APIFY, BY_NAME, async_apify(self.fake, lambda body: [profile("Maren", "Holt", "maren-holt-11", "DPO")]))
+        state = self.run_engine([ROW_A], cap=5.0)
+        dm = state["companies"][0]["dms"][0]
+        self.assertEqual((dm["full_name"], dm["linkedin_url"], dm["step3"]), ("Maren Holt", "", "failed"))
+        self.assertEqual([o for o in self.outcomes() if o["step"] == 3], [])   # 3a/3b/3c/3d can't match: not paid for
+        self.assertEqual(self.fake.keys_for(APIFY, BY_NAME), [])
+        _, buyers = self.table("buyers_final.csv")
+        self.assertIn("step 3 failed", buyers[0]["notes"])
+
+    def test_2a_never_sends_an_empty_domain(self):
+        self.fake.on(OB, RESOLVE, lambda p, k: ok(self.fake, OB, RESOLVE, NOT_FOUND))
+        self.fake.on("mrscraper", "/serp/google", lambda p, k: ok(self.fake, "mrscraper", "/serp/google", {"organic": []}))
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}))
+        self.run_engine([dict(ROW_A, Domain="  ")], cap=5.0)
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1b")])     # 1a has no domain to send
+        people = [p["payload"]["input"]["body"]["company"] for p in self.fake.posts if p["payload"]["endpoint"] == PEOPLE]
+        self.assertEqual(people, [{"name": "Northwind Grocers Ltd"}] * 3)
+
+    def person(self):
+        return {"name": "Hale Ibsen", "ctx": "Brightwell Energy", "headline": "", "item_context": "",
+                "first_name": "Hale", "last_name": "Ibsen", "linkedin_url": "", "source": ""}
+
+    def test_step_4_names_must_be_equal_not_a_prefix(self):
+        serp = lambda title, s: {"output": {"organic": [{"link": "https://uk.linkedin.com/in/" + s, "title": title}]}}
+        p = self.person()
+        self.assertFalse(engine.handle_4d({}, {"item": p}, {"tool": "mrscraper"},
+                                          serp("Hale Ibsenson - CTO - Brightwell Energy | LinkedIn", "hale-ibsenson"), "r"))
+        self.assertFalse(engine.handle_4d({}, {"item": p}, {"tool": "mrscraper"},
+                                          serp("Hale Ibsen Jr - CTO | LinkedIn", "hale-ibsen-jr"), "r"))
+        self.assertEqual(p["linkedin_url"], "")
+        self.assertTrue(engine.handle_4d({}, {"item": p}, {"tool": "mrscraper"},
+                                         serp("Hale Ibsen - Security Architect | LinkedIn", "hale-ibsen-5"), "r"))
+        self.assertEqual((p["linkedin_url"], p["source"]), ("https://www.linkedin.com/in/hale-ibsen-5", "mrscraper"))
+
+    def test_page_links_ddg_redirects_and_exact_names(self):
+        p = self.person()
+        page = ("[Hale Ibsen - Security Architect - Brightwell Energy | LinkedIn]"
+                "(//duckduckgo.com/l/?uddg=https%3A%2F%2Fuk.linkedin.com%2Fin%2Fhale-ibsen-5&rut=8f2a9c)\n"
+                "uk.linkedin.com/in/hale-ibsen-5\nHale Ibsen. Security Architect at Brightwell Energy.")
+        found = engine.urls_near_name(p, page)
+        self.assertEqual({engine.normalize_linkedin(u) for _, u, _ in found}, {"https://www.linkedin.com/in/hale-ibsen-5"})
+        self.assertEqual(engine.pick_confident(p, found), "https://www.linkedin.com/in/hale-ibsen-5")
+        other = "[Hale Ibsenson - Baker - Ovenly | LinkedIn](https://www.linkedin.com/in/hale-ibsenson-1)"
+        self.assertEqual([equal for equal, _, _ in engine.urls_near_name(p, other)], [False])
+        self.assertEqual(engine.pick_confident(p, engine.urls_near_name(p, other)), "")
+
+
+class OutputLabelTests(EndToEndTests):
+    def test_step_4_cut_short_is_not_finished_not_unresolved(self):
+        self.world()
+        stop = threading.Event()
+        real = self.fake.routes[("litescrape", "/web/fetch")]
+
+        def fetch(payload, key):
+            stop.set()                                               # the stop flag goes up while step 4 is under way
+            return real(payload, key)
+
+        self.fake.on("litescrape", "/web/fetch", fetch)
+        state = self.run_engine([ROW_A, ROW_B], cap=5.0, stop=stop)
+        _, warm = self.table("warm_paths.csv")
+        pending = {p["name"] for p in state["persons"].values() if p["step4"] == "pending"}
+        self.assertTrue(pending)
+        for w in warm:
+            if w["connection_full_name"] in pending:
+                self.assertEqual((w["connection_linkedin_source"], w["connection_linkedin_url"]), ("not_finished", ""))
+            else:
+                self.assertNotEqual(w["connection_linkedin_source"], "not_finished")
+
+    def test_cap_reached_is_shown_on_the_item(self):
+        self.world()
+        state = self.run_engine([ROW_A], cap=0.033)                  # people + one profile fit; nothing after that
+        _, buyers = self.table("buyers_final.csv")
+        _, warm = self.table("warm_paths.csv")
+        got = {w["connection_full_name"]: w["connection_linkedin_source"] for w in warm}
+        self.assertEqual(got, {"Petra Lind": "profile_link", "Orla Venn": "raw_reply", "Quentin Marsh": "cap_reached"})
+        self.assertEqual(buyers[0]["profile_found_by"], "apify_full_co")
+        self.assertIn("step 3 cap_reached", buyers[1]["notes"])
+        self.assertIn("step 3 cap_reached", buyers[2]["notes"])
+        self.assertLessEqual(state["spent"], 33000)
+        self.assertTrue(all(j["done"] for j in state["jobs"]))      # marked, not parked: the run ended by itself
+        with open(self.path("summary.json")) as f:
+            summary = json.load(f)
+        self.assertEqual((summary["end_reason"], summary["open_jobs"]), ("done", 0))
+        self.assertEqual(summary["steps"]["3"], {"cap_reached": 2, "ok": 1})
+        self.assertEqual(summary["steps"]["4"], {"cap_reached": 1, "ok": 1})
+
+    def test_stuck_hold_is_settled_when_the_output_comes_from_the_cache(self):
+        # two companies with the same name send the same 1c request; A's call is stuck, B's succeeds,
+        # then A takes the output from the cache: A's reserved hold must not stay "carried" forever
+        n = {"calls": 0}
+
+        def serp(payload, key):
+            n["calls"] += 1
+            if n["calls"] == 1:
+                raise TimeoutError("timed out")
+            return ok(self.fake, "mrscraper", "/serp/google", {"organic": []}, micro=1000)
+
+        self.fake.routes.clear()
+        self.fake.on(OB, RESOLVE, lambda p, k: ok(self.fake, OB, RESOLVE, NOT_FOUND))
+        self.fake.on("mrscraper", "/serp/google", serp)
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}))
+        rows = [dict(ROW_A, Account="Samename Trading", Domain="one.example"),
+                dict(ROW_A, Account="Samename Trading", Domain="one.example")]
+        state = self.run_engine(rows, cap=5.0)
+        self.assertEqual(self.fake.keys_for("mrscraper", "/serp/google"), [K("c0001.1c"), K("c0002.1c")])
+        self.assertEqual(state["carried"], 0)
+        self.assertEqual(sum(1 for j in state["jobs"] if j["carry"]), 0)
+        with open(self.path("ledger.csv"), newline="") as f:
+            ledger = [r for r in csv.DictReader(f) if r["tool"] == "mrscraper"]
+        self.assertEqual([(r["outcome"], r["cost_source"]) for r in ledger],
+                         [("stuck", "hold_carried"), ("ok", "billing"), ("stuck_settled", "hold")])
+        with open(self.path("summary.json")) as f:
+            summary = json.load(f)
+        self.assertEqual((summary["carried_holds_usd"], summary["carried_holds"]), (0.0, 0))
+
+
+class CmdRunTests(unittest.TestCase):
+    """cmd_run with the real lock and real signal handlers; paths point into a temp folder, transport is fake."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.saved = (engine.APPROVED_PATH, engine.LOCK_PATH, engine.RUNS_DIR, engine.transport, engine.run_engine)
+        engine.APPROVED_PATH = os.path.join(d, "APPROVED")
+        engine.LOCK_PATH = os.path.join(d, "engine.lock")
+        engine.RUNS_DIR = os.path.join(d, "runs")
+        self.calls = []
+        self.input = os.path.join(d, "in.csv")
+        with open(self.input, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(HEADER)
+            w.writerow([ROW_A[h] for h in HEADER])
+            w.writerow([ROW_B[h] for h in HEADER])
+        self.args = argparse.Namespace(input=self.input, cap=0.0, minutes=5.0, limit=None, run_id="sig")
+        self.handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+
+    def tearDown(self):
+        (engine.APPROVED_PATH, engine.LOCK_PATH, engine.RUNS_DIR, engine.transport, engine.run_engine) = self.saved
+        signal.signal(signal.SIGINT, self.handlers[0])
+        signal.signal(signal.SIGTERM, self.handlers[1])
+        self.tmp.cleanup()
+
+    def approve(self):
+        with open(engine.APPROVED_PATH, "w") as f:
+            f.write(engine.code_hash() + "\n")
+
+    def run_cmd(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = engine.cmd_run(self.args)
+        return code, out.getvalue()
+
+    def test_refuses_without_approved_and_makes_no_call(self):
+        engine.transport = lambda *a: self.fail("a call was made without approval")
+        code, out = self.run_cmd()
+        self.assertEqual(code, 2)
+        self.assertIn("REFUSED", out)
+        self.assertFalse(os.path.exists(engine.LOCK_PATH))
+        self.assertFalse(os.path.exists(engine.RUNS_DIR))
+        with open(engine.APPROVED_PATH, "w") as f:
+            f.write("0" * 64)
+        self.assertEqual(self.run_cmd()[0], 2)                       # wrong hash
+
+    def test_real_sigint_finishes_the_batch_then_releases_the_lock(self):
+        self.approve()
+        seen = {}
+
+        def transport(method, url, headers, body, timeout):
+            self.calls.append(json.loads(body)["input"])
+            if len(self.calls) == 1:
+                seen["lock_held_in_flight"] = os.path.exists(engine.LOCK_PATH)
+                signal.raise_signal(signal.SIGINT)                   # a real SIGINT while the batch is in flight
+                time.sleep(0.05)
+            obj = {"runId": "R%d" % len(self.calls), "status": "COMPLETED", "output": NOT_FOUND,
+                   "providerResponse": {"httpStatus": 200},
+                   "billing": {"reportedCost": {"currency": "USD", "value": 0, "unit": "MICRO_DOLLAR"}}}
+            return 200, {}, json.dumps(obj).encode()
+
+        engine.transport = transport
+        code, out = self.run_cmd()
+        self.assertEqual(code, 0)
+        self.assertTrue(seen["lock_held_in_flight"])
+        self.assertEqual(len(self.calls), 2)                         # the batch in flight finished; no new batch (1b)
+        self.assertFalse(os.path.exists(engine.LOCK_PATH))           # lock released
+        with open(os.path.join(engine.RUNS_DIR, "sig", "summary.json")) as f:
+            self.assertEqual(json.load(f)["end_reason"], "signal")
+        self.assertTrue(os.path.isfile(os.path.join(engine.RUNS_DIR, "sig", "buyers_final.csv")))
+        self.assertEqual(signal.getsignal(signal.SIGINT), self.handlers[0])
+
+    def test_lock_is_released_when_the_engine_raises(self):
+        self.approve()
+        seen = {}
+
+        def boom(*a, **k):
+            seen["locked"] = os.path.exists(engine.LOCK_PATH)
+            seen["handler_installed"] = signal.getsignal(signal.SIGINT) is not self.handlers[0]
+            raise RuntimeError("synthetic crash")
+
+        engine.run_engine = boom
+        with self.assertRaises(RuntimeError):
+            self.run_cmd()
+        self.assertEqual(seen, {"locked": True, "handler_installed": True})
+        self.assertFalse(os.path.exists(engine.LOCK_PATH))
+
+    def test_lock_is_exclusive_and_a_live_holder_is_never_removed(self):
+        self.approve()
+        self.assertTrue(engine.acquire_lock("first"))
+        engine.transport = lambda *a: self.fail("started while the lock was held")
+        code, out = self.run_cmd()
+        self.assertEqual(code, 2)
+        self.assertIn("engine.lock", out)
+        with open(engine.LOCK_PATH) as f:
+            self.assertEqual(json.load(f)["run_id"], "first")        # the refused start did not touch the lock
+        real_open, flags = os.open, []
+
+        def spy(path, fl, *a, **k):
+            flags.append((os.path.basename(str(path)), fl))
+            return real_open(path, fl, *a, **k)
+
+        engine.release_lock()
+        engine.os.open = spy
+        try:
+            self.assertTrue(engine.acquire_lock("second"))
+        finally:
+            engine.os.open = real_open
+        self.assertTrue(any(name == "engine.lock" and fl & os.O_EXCL and fl & os.O_CREAT for name, fl in flags))
+
+
+class HookBashTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        hooks = os.path.join(self.tmp.name, ".claude", "hooks")
+        os.makedirs(hooks)
+        self.script = os.path.join(hooks, "guard_engine.py")
+        with open(os.path.join(ROOT, ".claude", "hooks", "guard_engine.py")) as f, open(self.script, "w") as g:
+            g.write(f.read())
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def denied(self, command):
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+        p = subprocess.run([sys.executable, self.script], input=json.dumps(event), capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0)
+        if p.stdout.strip():
+            self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        return bool(p.stdout.strip())
+
+    WRITES = ["sed -i 's/600/900/' config.json", "sed -E -i.bak s/a/b/ engine.py", "echo x > engine.py",
+              "echo abc >> APPROVED", "cat new.py | tee engine.py", "mv engine.py engine.bak",
+              "cp /tmp/other.py engine.py", "rm -f config.json", "truncate -s 0 APPROVED",
+              "git checkout -- engine.py", "git restore config.json", "git stash push engine.py",
+              "python3 engine.py approve", "cd /repo && python3 ./engine.py approve",
+              "python3 -c \"open('config.json', 'w').write('{}')\""]
+    READS = ["cat engine.py", "grep -n max_in_flight config.json", "sed -n 1,20p engine.py", "wc -l engine.py 2>&1",
+             "python3 -m unittest tests/test_engine.py -v", "sha256sum engine.py config.json", "cat APPROVED",
+             "rm -f notes.txt", "echo hi > /tmp/out.txt", "sed -i s/a/b/ tests/test_engine.py", "ls -la",
+             "tail -f runs/x/status.json", "diff engine.py /tmp/engine_old.py"]
+
+    def test_bash_writes_are_denied_only_while_the_lock_exists(self):
+        for command in self.WRITES + self.READS:
+            self.assertFalse(self.denied(command), command)          # no lock: everything is allowed
+        with open(os.path.join(self.tmp.name, "engine.lock"), "w") as f:
+            f.write("{}")
+        for command in self.WRITES:
+            self.assertTrue(self.denied(command), command)
+        for command in self.READS:
+            self.assertFalse(self.denied(command), command)          # reading stays allowed
+
+    def test_settings_has_a_bash_matcher(self):
+        with open(os.path.join(ROOT, ".claude", "settings.json")) as f:
+            entries = json.load(f)["hooks"]["PreToolUse"]
+        self.assertEqual([e["matcher"] for e in entries], ["Edit|Write|NotebookEdit", "Bash"])
+        self.assertTrue(all("guard_engine.py" in e["hooks"][0]["command"] for e in entries))
+
+
+# ------------------------------------------------------------------ fix round 1b
+
+class OnePaidCallTests(EngineCase):
+    def test_next_action_is_the_whole_rule(self):
+        act = lambda tries, outcome, charged: engine.next_action({"tries": tries}, outcome, charged)
+        self.assertEqual(act(1, "ok", True), "parse")
+        self.assertEqual(act(1, "ok", False), "parse")
+        self.assertEqual(act(1, "stuck", False), "retry_same_key")       # no reply: second try, same key
+        self.assertEqual(act(1, "error", False), "retry_new_key")        # failed, not charged: second try
+        self.assertEqual(act(1, "error", True), "next_tool")             # charged: final, never re-called
+        self.assertEqual(act(1, "cant", False), "next_tool")
+        self.assertEqual(act(2, "stuck", False), "next_tool")            # never a third time
+        self.assertEqual(act(2, "error", False), "next_tool")
+        for tries in (0, 1, 2, 7):                                       # rate limits and wallet are not tries
+            self.assertEqual(act(tries, "rate_limited", False), "rate_limit")
+            self.assertEqual(act(tries, "wallet", False), "wallet")
+        self.assertEqual(CFG["max_tries"], 2)
+
+    def people_then_nothing(self, first):
+        n = {"calls": 0}
+
+        def people(payload, key):
+            n["calls"] += 1
+            return first(payload) if n["calls"] == 1 else ok(self.fake, OB, PEOPLE, {"status": "not_found"})
+
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, people)
+        return self.run_engine([ROW_A], cap=5.0)
+
+    def test_a_charged_failure_is_final_and_never_called_again(self):
+        def failed_but_charged(payload):
+            body = run_body(self.fake, OB, PEOPLE, None, micro=4000, status="FAILED")
+            return 500, {}, body
+
+        state = self.people_then_nothing(failed_but_charged)
+        keys = self.fake.keys_for(OB, PEOPLE)
+        self.assertEqual(keys[:2], [K("c0001.2a.t1"), K("c0001.2a.t2")])     # old code: a second paid try of t1
+        self.assertEqual(state["spent"], 4000)
+
+    def test_an_uncharged_failure_gets_one_more_try_with_a_new_key(self):
+        def failed_free(payload):
+            return 500, {}, run_body(self.fake, OB, PEOPLE, None, micro=0, status="FAILED")
+
+        self.people_then_nothing(failed_free)
+        keys = self.fake.keys_for(OB, PEOPLE)
+        self.assertEqual(keys[:3], [K("c0001.2a.t1"), K("c0001.2a.t1", 2), K("c0001.2a.t2")])
+        self.assertGreaterEqual(self.fake.posts[2]["t"] - self.fake.posts[1]["t"], 60)
+
+    def test_failures_never_get_a_third_try(self):
+        self.resolve_ok()
+        self.fake.on(OB, PEOPLE, lambda p, k: (500, {}, run_body(self.fake, OB, PEOPLE, None, status="FAILED")))
+        self.run_engine([ROW_A], cap=5.0)
+        self.assertEqual(self.fake.keys_for(OB, PEOPLE), [
+            K("c0001.2a.t1"), K("c0001.2a.t1", 2), K("c0001.2a.t2"), K("c0001.2a.t2", 2),
+            K("c0001.2a.t3"), K("c0001.2a.t3", 2)])
+
+    def test_a_broken_connection_is_retried_once_with_the_same_key(self):
+        def route(payload, key):
+            if "domain" in payload["input"]["body"]:
+                raise ConnectionResetError("synthetic reset")            # the reply was lost: maybe it ran
+            return ok(self.fake, OB, RESOLVE, NOT_FOUND)
+
+        self.fake.on(OB, RESOLVE, route)
+        self.run_engine([ROW_A], cap=0.0)
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a"), K("c0001.1a"), K("c0001.1b")])
+        self.assertGreaterEqual(self.fake.posts[1]["t"] - self.fake.posts[0]["t"], 60)
+
+    def test_rate_limits_do_not_use_up_the_two_tries(self):
+        n = {"calls": 0}
+
+        def route(payload, key):
+            n["calls"] += 1
+            if n["calls"] <= 3:
+                return error(429, "RATE_LIMITED", {"Retry-After": "5"})
+            if n["calls"] == 4:
+                return error(503, "SERVICE_UNAVAILABLE")
+            return ok(self.fake, OB, RESOLVE, resolve_out("Northwind Grocers", "northwindgrocers.co.uk", "northwind-grocers"))
+
+        self.fake.on(OB, RESOLVE, route)
+        state = self.run_engine([ROW_A], cap=0.0)
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a", a) for a in (1, 2, 3, 4, 5)])
+        self.assertEqual(state["companies"][0]["step1"], "ok")
+
+
+class RateLimitSignalTests(EngineCase):
+    DONE = {"runId": "r", "status": "COMPLETED", "providerResponse": {"httpStatus": 200}}
+
+    def test_all_six_signals(self):
+        lim = lambda status, body: engine.is_rate_limited({"http_status": status, "body": body})
+        done = self.DONE
+        self.assertTrue(lim(429, {"code": 429, "message": "x"}))                                   # 1 HTTP 429
+        self.assertTrue(lim(200, dict(done, providerResponse={"httpStatus": 429})))                # 2 provider 429
+        self.assertTrue(lim(400, {"code": 400, "errorCode": "RATE_LIMITED"}))                      # 3 errorCode
+        for key in ("retryAfter", "retryAfterSeconds", "retry_after"):                             # 4 key anywhere
+            self.assertTrue(lim(200, dict(done, output={"data": {"meta": [{key: 12}]}})), key)
+        for text in ("rate_limited", "Rate limit hit", "Too Many Requests", "quota exceeded", "throttled"):
+            self.assertTrue(lim(200, dict(done, output={"status": text})), text)                   # 5 output.status
+            self.assertTrue(lim(200, dict(done, output={"error": text})), text)                    # 6 error text
+            self.assertTrue(lim(200, dict(done, output={"error": {"message": text}})), text)
+            self.assertTrue(lim(500, {"code": 500, "message": text}), text)
+        self.assertFalse(lim(200, dict(done, output={"status": "found", "data": [{"summary": "I throttle engines"}]})))
+        self.assertFalse(lim(200, dict(done, output=[{"firstName": "A"}])))
+        self.assertFalse(lim(404, {"code": 404, "message": "Not Found"}))
+        for body in (dict(done, output={"x": {"retry_after": 9}}), dict(done, output={"status": "too many requests"})):
+            res = {"http_status": 200, "headers": {}, "body": body, "text": "", "error": ""}
+            self.assertEqual(engine.classify(res)[0], "rate_limited")                              # before the ok branch
+        res = {"http_status": 200, "headers": {}, "body": dict(done, output={"x": {"retry_after": 9}}), "text": "",
+               "error": ""}
+        self.assertEqual(engine.classify(res), ("rate_limited", 9.0))
+
+    def test_old_rate_limit_replies_are_dropped_from_the_raw_cache(self):
+        # an older run logged two replies as "ok": a good resolve, and a people reply that hides a rate limit
+        old = os.path.join(self.runs_dir, "old")
+        os.makedirs(old)
+        good = run_body(self.fake, OB, RESOLVE, resolve_out("Northwind Grocers", "northwindgrocers.co.uk", "northwind-grocers"))
+        bad = run_body(self.fake, OB, PEOPLE, {"status": "found", "data": [], "meta": {"retryAfter": 30}})
+        people_input = {"body": {"company": {"linkedinUrl": "https://www.linkedin.com/company/northwind-grocers"},
+                                 "filters": {"keywords": CFG["people_keywords"]["1"]}, "limit": 25}}
+        with open(os.path.join(old, "replies.jsonl"), "w") as f:
+            for n, (endpoint, inp, body) in enumerate([(RESOLVE, {"body": {"domain": "northwindgrocers.co.uk"}}, good),
+                                                       (PEOPLE, people_input, bad)]):
+                base = {"run_id": "old", "provider": OB, "endpoint": endpoint, "input": inp, "http_status": 200}
+                f.write(json.dumps(dict(base, kind="reply", response=json.dumps(body))) + "\n")
+                f.write(json.dumps(dict(base, kind="outcome", reply_line=2 * n + 1, outcome="ok")) + "\n")
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE, {"status": "not_found"}))
+        state = self.run_engine([ROW_A], cap=5.0)
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [])                    # the good reply was reused
+        self.assertEqual(self.fake.keys_for(OB, PEOPLE)[0], K("c0001.2a.t1"))    # the bad one was not
+        self.assertEqual(state["companies"][0]["linkedin_url"], "https://www.linkedin.com/company/northwind-grocers")
+
+
+class Step1Tests(EngineCase):
+    def company(self):
+        return engine.make_company(1, dict(ROW_B))
+
+    def test_1a_rejects_a_wrong_name_even_on_the_exact_domain(self):
+        c = self.company()
+        body = {"output": resolve_out("Kite & Key Clothing store", "brightwell.example", "kite-key-clothing")}
+        self.assertTrue(engine.same_domain(body["output"]["company"]["domain"], c["domain"]))
+        self.assertFalse(engine.handle_1a({}, {"item": c}, {}, body, "r"))
+        self.assertEqual(c["linkedin_url"], "")
+        self.assertTrue(engine.handle_1a({}, {"item": c}, {}, {"output": resolve_out(
+            "Brightwell Energy", "brightwell.example", "brightwell-energy")}, "r"))
+
+    def test_1b_accepts_same_domain_or_name(self):
+        other_name = {"output": resolve_out("BWE Holdings Two", "www.brightwell.example", "bwe")}
+        other_both = {"output": resolve_out("Kite & Key", "kite.example", "kite")}
+        same_name = {"output": resolve_out("Brightwell Energy", "elsewhere.example", "brightwell-energy")}
+        self.assertTrue(engine.handle_1b({}, {"item": self.company()}, {}, other_name, "r"))
+        self.assertFalse(engine.handle_1b({}, {"item": self.company()}, {}, other_both, "r"))
+        self.assertTrue(engine.handle_1b({}, {"item": self.company()}, {}, same_name, "r"))
+
+    def test_1c_searches_the_domain_and_accepts_title_or_description(self):
+        c = self.company()
+        self.assertEqual(engine.build_1c({}, {"item": c}, {}), {"body": {
+            "query": '"brightwell.example" site:linkedin.com/company', "region": "gb", "language": "en"}})
+        self.assertIsNone(engine.build_1c({}, {"item": dict(c, domain="")}, {}))
+        serp = lambda results: {"output": {"organic": results}}
+        by_description = serp([
+            {"link": "https://uk.linkedin.com/company/kite-key", "title": "Kite & Key", "description": "Clothing."},
+            {"link": "https://uk.linkedin.com/in/someone", "title": "Brightwell Energy", "description": ""},
+            {"link": "https://uk.linkedin.com/company/bwe-power?trk=x", "title": "BWE Power | LinkedIn",
+             "description": "Website: http://www.Brightwell.example Industry: Utilities"}])
+        self.assertTrue(engine.handle_1c({}, {"item": c}, {}, by_description, "r"))
+        self.assertEqual((c["linkedin_url"], c["linkedin_source"]), ("https://www.linkedin.com/company/bwe-power", "mrscraper"))
+        c2 = self.company()
+        by_title = serp([{"link": "https://www.linkedin.com/company/brightwell-energy", "title": "Brightwell Energy | LinkedIn"}])
+        self.assertTrue(engine.handle_1c({}, {"item": c2}, {}, by_title, "r"))
+        c3 = self.company()
+        neither = serp([{"link": "https://uk.linkedin.com/company/kite-key", "title": "Kite & Key", "description": "x"}])
+        self.assertFalse(engine.handle_1c({}, {"item": c3}, {}, neither, "r"))
+
+
+class LinkedInShapeTests(unittest.TestCase):
+    def test_every_accepted_shape(self):
+        n = engine.normalize_linkedin
+        cases = {
+            "uk.linkedin.com/in/jane-doe-1a2b3c": "https://www.linkedin.com/in/jane-doe-1a2b3c",
+            "https://www.linkedin.com/in/jane-doe/": "https://www.linkedin.com/in/jane-doe",
+            "linkedin.com/in/jane-doe?trk=x": "https://www.linkedin.com/in/jane-doe",
+            "/in/jos%C3%A9-garc%C3%ADa": "https://www.linkedin.com/in/josé-garcía",
+            "https://www.linkedin.com/in/jos%C3%A9-garc%C3%ADa": "https://www.linkedin.com/in/josé-garcía",
+            "https%3A%2F%2Fuk.linkedin.com%2Fin%2Fhale-ibsen-5&rut=8f2a9c": "https://www.linkedin.com/in/hale-ibsen-5",
+            "/in/ACwAAAB12xyz": "https://www.linkedin.com/in/ACwAAAB12xyz",
+            "https://www.linkedin.com/in/ACwAAAB12xyz": "https://www.linkedin.com/in/ACwAAAB12xyz",
+            "/pub/john-smith/1a/2b/3c": "https://www.linkedin.com/pub/john-smith/1a/2b/3c",
+            "http://www.linkedin.com/pub/John-Smith/1A/2b/3c?trk=x": "https://www.linkedin.com/pub/john-smith/1a/2b/3c",
+            "m.linkedin.com/in/x": "https://www.linkedin.com/in/x",
+            "mobile.linkedin.com/in/x_y": "https://www.linkedin.com/in/x_y",
+            "https://uk.linkedin.com/company/-tesco": "https://www.linkedin.com/company/-tesco",
+            "/in/name/en": "https://www.linkedin.com/in/name",
+            "https://de.linkedin.com/in/name/?originalSubdomain=uk": "https://www.linkedin.com/in/name",
+            "http://ca.linkedin.com/in/Jane-Doe": "https://www.linkedin.com/in/jane-doe",
+            "https://www.linkedin.com/showcase/acme-cloud/": "https://www.linkedin.com/company/acme-cloud",
+            "https://www.linkedin.com/school/leeds-uni/": "https://www.linkedin.com/company/leeds-uni",
+            "//duckduckgo.com/l/?uddg=https%3A%2F%2Fuk.linkedin.com%2Fin%2Fhale-ibsen-5&rut=8f2a9c":
+                "https://www.linkedin.com/in/hale-ibsen-5",
+            "https://www.bing.com/ck/a?!&&p=abc&u=a1aHR0cHM6Ly91ay5saW5rZWRpbi5jb20vaW4vaGFsZS1pYnNlbi01&ntb=1":
+                "https://www.linkedin.com/in/hale-ibsen-5",
+        }
+        for raw, want in cases.items():
+            self.assertEqual(n(raw), want, raw)
+        for end in '/?#&;="\'<>) ':                                      # the slug ends at the first such character
+            self.assertEqual(n("see https://www.linkedin.com/in/jane-doe%stail" % end),
+                             "https://www.linkedin.com/in/jane-doe", repr(end))
+        for raw in ("", "https://example.test/in/x", "https://notlinkedin.com/in/x", "linkedin.com/jobs/view/1",
+                    "https://evil.example/linkedin.com.fake/in/x", "foo.bar.linkedin.com.evil.test/in/x"):
+            self.assertEqual(n(raw), "", raw)
+
+    def test_person_key(self):
+        self.assertEqual(engine.slug("/in/ACwAAAB12xyz"), "ACwAAAB12xyz")
+        self.assertEqual(engine.slug("https://uk.linkedin.com/in/Jane-Doe/en"), "jane-doe")
+        self.assertEqual(engine.slug("linkedin.com/pub/john-smith/1a/2b/3c"), "john-smith/1a/2b/3c")
+        self.assertTrue(engine.person_url("linkedin.com/pub/john-smith/1a/2b/3c"))
+        self.assertEqual(engine.person_url("linkedin.com/company/acme"), "")
+
+    def test_bing_wrapped_links_in_a_page(self):
+        p = {"name": "Hale Ibsen", "ctx": "Brightwell Energy"}
+        page = ("[Hale Ibsen - Security Architect | LinkedIn](https://www.bing.com/ck/a?!&&p=1f&"
+                "u=a1aHR0cHM6Ly91ay5saW5rZWRpbi5jb20vaW4vaGFsZS1pYnNlbi01&ntb=1)")
+        self.assertEqual(engine.pick_confident(p, engine.urls_near_name(p, page)),
+                         "https://www.linkedin.com/in/hale-ibsen-5")
+
+
+class OnlyPeopleTests(unittest.TestCase):
+    DM = {"full_name": "Tobias Renn", "linkedin_url": "https://www.linkedin.com/in/tobias-renn-22"}
+
+    def names(self, **sections):
+        prof = profile("Tobias", "Renn", "tobias-renn-22", "x", **sections)
+        return sorted((r["relationship_type"], r["name"]) for r in engine.extract_warm_paths(self.DM, prof, "ref"))
+
+    def test_project_publication_patent_award_fixtures(self):
+        got = self.names(
+            projects=[{"title": "Cookie banner rebuild", "name": "Cookie Banner Rebuild",
+                       "company": {"name": "Jane Company Person", "url": "https://www.linkedin.com/in/not-a-person"},
+                       "associatedWith": {"name": "Northwind Grocers", "members": ["Hidden Person"]},
+                       "client": {"name": "Brightwell Energy plc", "linkedinUrl": "https://www.linkedin.com/company/bwe"},
+                       "teamMembers": [{"fullName": "Una Fairweather", "profileUrl": "https://uk.linkedin.com/in/una-f"},
+                                       {"name": "Northwind Grocers Ltd"}, {"name": "Platform Team 2"},
+                                       {"name": "Acme Showcase", "url": "https://www.linkedin.com/showcase/acme"}],
+                       "sponsor": {"name": "Wren Castellan", "url": "https://www.linkedin.com/pub/wren-castellan/1a/2b/3c"}}],
+            publications=[{"title": "Consent at scale", "publisher": {"name": "Synthetic Press House"},
+                           "journal": {"name": "Journal of Synthetic Data"},
+                           "coAuthors": ["Quentin Marsh", "IEEE", "Leeds University", "ACME DATA", "Madonna",
+                                         "Rana Oyelaran-Smith", "One Two Three Four Five Six"],
+                           "authors": [{"firstName": "Sven", "lastName": "Achterberg"}, {"name": "Tobias Renn"}]}],
+            patents=[{"title": "Method for consent receipts", "issuer": {"name": "Edda Issuer Stone"},
+                      "organisation": {"people": ["Org Person"]}, "institution": [{"fullName": "Insti Tute"}],
+                      "coInventors": [{"name": "Ilka Brandt"}], "inventors": "Mads Okafor",
+                      "assignee": {"name": "Brightwell Energy"}}],
+            honorsAndAwards=[{"title": "Privacy Team of the Year", "issuedBy": "UK Data Awards",
+                              "issuer": {"name": "UK Data Awards"}, "school": {"name": "Leeds School"},
+                              "logo": {"name": "Logo Person"}, "recipients": ["Edda Stone", "UK Data Awards",
+                                                                             "Privacy Council", "Tobias Renn"]}])
+        self.assertEqual(got, [
+            ("award_co_recipient", "Edda Stone"),
+            ("patent_coinventor", "Ilka Brandt"), ("patent_coinventor", "Mads Okafor"),
+            ("project_member", "Una Fairweather"), ("project_member", "Wren Castellan"),
+            ("publication_coauthor", "Quentin Marsh"), ("publication_coauthor", "Rana Oyelaran-Smith"),
+            ("publication_coauthor", "Sven Achterberg")])
+
+    def test_names_must_look_like_a_person(self):
+        for name in ("Edda Stone", "Mary J. Blige", "Jean-Luc van der Berg", "Dr. Ada Lovelace PhD"):
+            self.assertTrue(engine.looks_like_person(name), name)
+        for name in ("IEEE", "Madonna", "UK DATA AWARDS", "Northwind Grocers Ltd", "Acme Group", "Leeds University",
+                     "Royal Society", "Agent 47", "The Privacy Council", "Oxford Press", "First Direct Bank",
+                     "Smith and Jones Partners", "a b c d e f"):
+            self.assertFalse(engine.looks_like_person(name), name)
+
+    def test_recommendations_are_people_by_definition(self):
+        got = self.names(givenRecommendations=[{"givenTo": "Cher", "description": "x"}],
+                         receivedRecommendations=[{"givenBy": "Orla Venn", "description": "y"}])
+        self.assertEqual(got, [("recommendation_given", "Cher"), ("recommendation_received", "Orla Venn")])
 
 
 if __name__ == "__main__":
