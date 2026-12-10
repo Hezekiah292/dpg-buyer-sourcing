@@ -6,6 +6,7 @@ Every name, company and URL below is made up. The reply shapes copy the real Mon
 import csv
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,7 @@ class FakeMonid:
         self.routes = {}       # (provider, endpoint) -> fn(payload, key) -> (status, headers, obj)
         self.runs = {}         # runId -> list of (status, headers, obj), one per poll (the last one repeats)
         self.posts, self.gets, self.events = [], [], []
+        self.store = {}        # idempotency key -> stored response (only responses that created a run)
         self.in_flight = self.max_in_flight = self.n = 0
         self.delay = 0.0
 
@@ -76,8 +78,16 @@ class FakeMonid:
                 payload = json.loads(body)
                 with self.lock:
                     self.posts.append({"key": key, "payload": payload, "t": self.clock.now(), "headers": headers})
-                fn = self.routes.get((payload["provider"], payload["endpoint"]))
-                status, hdrs, obj = fn(payload, key) if fn else error(404, "NOT_FOUND")
+                with self.lock:
+                    stored = self.store.get(key)
+                if stored:                               # same key: the first response again, whatever its outcome
+                    status, hdrs, obj = stored
+                else:
+                    fn = self.routes.get((payload["provider"], payload["endpoint"]))
+                    status, hdrs, obj = fn(payload, key) if fn else error(404, "NOT_FOUND")
+                    if isinstance(obj, dict) and obj.get("runId"):   # gateway errors (no runId) store nothing
+                        with self.lock:
+                            self.store[key] = (status, hdrs, obj)
             else:
                 run_id = url.rsplit("/", 1)[1]
                 with self.lock:
@@ -104,6 +114,11 @@ def run_body(fake, provider, endpoint, output, micro=0, status="COMPLETED", prov
             "billing": {"reportedCost": {"currency": "USD", "value": micro, "unit": "MICRO_DOLLAR"}},
             "resultCount": 1, "billedUnits": 1,
             "createdAt": "2026-01-01T00:00:00.000Z", "completedAt": "2026-01-01T00:00:01.000Z"}
+
+
+def K(task_id, attempt=1, run_id="t1"):
+    """The idempotency key of a task attempt (tests run with the start nonce "n")."""
+    return "%s:n:%s:%d" % (run_id, task_id, attempt)
 
 
 def ok(fake, provider, endpoint, output, micro=0):
@@ -182,10 +197,17 @@ def async_apify(fake, lookup, polls_before_done=1):
 
 # ------------------------------------------------------------------ base class
 
-ROW_A = {"Company name": "Northwind Grocers Ltd", "Domain": "northwindgrocers.co.uk",
-         "Industry": "Retail", "UK HQ city": "Leeds"}
-ROW_B = {"Company name": "Brightwell Energy plc", "Domain": "brightwell.example",
-         "Industry": "Energy", "UK HQ city": "Bristol"}
+HEADER = ["Account", "Domain", "Industry", "UK HQ city", "Employees", "OneTrust user (Y/N + evidence)",
+          "Top intent topics & scores (dates)", "Other triggers", "Intent tier", "ZoomInfo company ID",
+          "Already in DPG prospecting files?"]
+ROW_A = dict(zip(HEADER, ["Northwind Grocers Ltd", "northwindgrocers.co.uk", "Retail", "Leeds", "1300",
+                          "Y: synthetic evidence, with a comma", "DPO 100 (2026-09-05); DP&P 94 (2026-09-12)", "",
+                          "High", "700001", "N"]))
+ROW_B = dict(zip(HEADER, ["Brightwell Energy plc", "brightwell.example", "Energy", "Bristol", "6000",
+                          "N", "IT GRC 80 (2026-08-01)", " new CISO ", "Medium", "700002", ""]))
+ENGINE_COLUMNS = ["company_linkedin_url", "company_linkedin_source", "dm_rank", "tier", "tier_name", "title_family",
+                  "dm_full_name", "dm_first_name", "dm_last_name", "dm_title", "dm_linkedin_url", "dm_location",
+                  "dm_headline", "dm_summary", "dm_found_by", "profile_found_by", "warm_path_count", "notes"]
 
 
 class EngineCase(unittest.TestCase):
@@ -208,7 +230,7 @@ class EngineCase(unittest.TestCase):
     def run_engine(self, rows, cap=5.0, minutes=600, run_id="t1", stop=None):
         return engine.run_engine(rows, cap, minutes, run_id, runs_dir=self.runs_dir,
                                  transport_fn=self.fake.transport, clock=self.clock.now,
-                                 sleep=self.clock.sleep, stop=stop, out=self.out.append)
+                                 sleep=self.clock.sleep, stop=stop, out=self.out.append, nonce="n")
 
     def path(self, name, run_id="t1"):
         return os.path.join(self.runs_dir, run_id, name)
@@ -217,10 +239,32 @@ class EngineCase(unittest.TestCase):
         with open(self.path(name, run_id), encoding="utf-8") as f:
             return [json.loads(x) for x in f]
 
+    def outcomes(self, run_id="t1"):
+        """One dict per call: its "outcome" line plus the decoded final reply it points to."""
+        raw, out = self.lines("replies.jsonl", run_id), []
+        for line in raw:
+            if line["kind"] == "outcome":
+                src = raw[line["reply_line"] - 1] if line["reply_line"] else {}
+                try:
+                    body = json.loads(src.get("response", ""))
+                except ValueError:
+                    body = src.get("response", "")
+                out.append(dict(line, response=body, retry_after_header=src.get("retry_after_header")))
+        return out
+
     def table(self, name, run_id="t1"):
         with open(self.path(name, run_id), newline="", encoding="utf-8") as f:
             rows = list(csv.reader(f))
         return rows[0], [dict(zip(rows[0], r)) for r in rows[1:]]
+
+    def distinct_companies(self, letters):
+        """Rows for separate companies ("Northwind Grocers A", ...) and a resolve route that tells them apart."""
+        def route(payload, key):
+            x = payload["input"]["body"]["domain"][2]
+            return ok(self.fake, OB, RESOLVE, resolve_out("Northwind Grocers " + x.upper(), "ng%s.example" % x,
+                                                          "northwind-grocers-" + x))
+        self.fake.on(OB, RESOLVE, route)
+        return [dict(ROW_A, Account="Northwind Grocers " + x, Domain="ng%s.example" % x.lower()) for x in letters]
 
     def resolve_ok(self, name="Northwind Grocers", company_slug="northwind-grocers"):
         self.fake.on(OB, RESOLVE, lambda p, k: ok(self.fake, OB, RESOLVE,
@@ -305,6 +349,16 @@ class NameAndUrlTests(unittest.TestCase):
         self.assertFalse(engine.name_match("Alpha Beta Gamma", "Alpha Zeta Delta"))   # Jaccard 1/5
         self.assertFalse(engine.name_match("", "Ltd"))
 
+    def test_name_match_is_on_whole_tokens(self):
+        for a, b in [("EE", "Three UK"), ("BT", "Debt Recovery Plus"), ("Boots", "Bootstrap Labs"),
+                     ("Next", "Nextbase"), ("EE", "Employee Benefits Ltd"), ("BT Group", "Abtran")]:
+            self.assertFalse(engine.name_match(a, b), (a, b))
+            self.assertFalse(engine.name_match(b, a), (a, b))
+        for a, b in [("BT Group", "BT"), ("Sainsbury's", "J Sainsbury plc"), ("Sainsburys", "Sainsbury's"),
+                     ("Ocado", "Ocado Retail"), ("Boots", "Boots UK Limited")]:
+            self.assertTrue(engine.name_match(a, b), (a, b))
+            self.assertTrue(engine.name_match(b, a), (a, b))
+
     def test_same_domain(self):
         self.assertTrue(engine.same_domain("https://www.northwind.co.uk/about", "northwind.co.uk"))
         self.assertTrue(engine.same_domain("shop.northwind.com", "NORTHWIND.com"))
@@ -320,6 +374,15 @@ class NameAndUrlTests(unittest.TestCase):
                          "https://www.linkedin.com/company/northwind-grocers")
         self.assertEqual(n("linkedin.com/company/acme?x=1"), "https://www.linkedin.com/company/acme")
         self.assertEqual(n("https://example.test/in/x"), "")
+        self.assertEqual(n("https://notlinkedin.com/in/x"), "")
+        # the slug stops at & ; = % ? #, and DuckDuckGo redirect values are decoded
+        self.assertEqual(n("uddg=https%3A%2F%2Fuk.linkedin.com%2Fin%2Fhale-ibsen-5&rut=8f2a9c"),
+                         "https://www.linkedin.com/in/hale-ibsen-5")
+        self.assertEqual(n("//duckduckgo.com/l/?uddg=https%3A%2F%2Fuk.linkedin.com%2Fin%2Fhale-ibsen-5&rut=8f2a9c"),
+                         "https://www.linkedin.com/in/hale-ibsen-5")
+        self.assertEqual(n("https://www.linkedin.com/in/hale-ibsen-5&rut=8f2a9c"),
+                         "https://www.linkedin.com/in/hale-ibsen-5")
+        self.assertEqual(n("linkedin.com/in/hale-ibsen-5;x=1"), "https://www.linkedin.com/in/hale-ibsen-5")
         self.assertEqual(n(""), "")
 
     def test_slug(self):
@@ -346,6 +409,13 @@ class CostAndOutcomeTests(unittest.TestCase):
         self.assertEqual(engine.reply_cost(self.res(503, {"code": 503}), 24000), (24000, "hold"))
         self.assertEqual(engine.reply_cost(self.res(400, {"code": 400, "errorCode": "MAX_COST_EXCEEDED"}), 24000),
                          (0, "no_run"))
+        # a rate-limited run body with no receipt is never booked at the hold; with a receipt, the receipt
+        limited = {"runId": "r", "status": "COMPLETED", "providerResponse": {"httpStatus": 429}}
+        self.assertEqual(engine.reply_cost(self.res(429, limited), 25000, "rate_limited"), (0, "no_charge"))
+        self.assertEqual(engine.reply_cost(self.res(429, dict(limited, **bill(700, "MICRO_DOLLAR"))), 25000,
+                                           "rate_limited"), (700, "billing"))
+        self.assertEqual(engine.reply_cost(self.res(200, {"runId": "r", "status": "BLOCKED"}), 25000, "wallet"),
+                         (0, "no_charge"))
 
     def test_outcomes(self):
         c = lambda *a, **k: engine.classify(self.res(*a, **k))[0]
@@ -354,7 +424,8 @@ class CostAndOutcomeTests(unittest.TestCase):
         self.assertEqual(c(402, {"code": 402, "errorCode": "WALLET_INSUFFICIENT_FUNDS"}), "wallet")
         for s in (400, 404, 410, 422):
             self.assertEqual(c(s, {"code": s}), "cant")
-        self.assertEqual(c(200, {"runId": "r", "status": "BLOCKED"}), "cant")
+        self.assertEqual(c(200, {"runId": "r", "status": "BLOCKED", "reason": "budget"}), "wallet")
+        self.assertEqual(c(200, {"runId": "r", "status": "STOPPED"}), "cant")
         self.assertEqual(c(403, dict(done, providerResponse={"httpStatus": 403})), "cant")
         for s in (500, 502, 503):
             self.assertEqual(c(s, {"code": s}), "error")
@@ -367,6 +438,12 @@ class CostAndOutcomeTests(unittest.TestCase):
                                                             output={"retryAfterSeconds": 12}))),
                          ("rate_limited", 12.0))
         self.assertEqual(engine.classify(self.res(429, {"code": 429})), ("rate_limited", None))
+        # a COMPLETED run with provider status 200 whose output says "wait" is rate_limited, never ok
+        self.assertEqual(engine.classify(self.res(200, dict(done, output={"retryAfterSeconds": 30}))),
+                         ("rate_limited", 30.0))
+        self.assertEqual(c(200, dict(done, output={"status": "rate_limited"})), "rate_limited")
+        self.assertEqual(c(200, dict(done, output={"status": "quota"})), "rate_limited")
+        self.assertEqual(c(200, dict(done, output={"status": "found"})), "ok")
 
 
 class WarmPathTests(unittest.TestCase):
@@ -435,6 +512,21 @@ class WarmPathTests(unittest.TestCase):
         award = got[("award_co_recipient", "Edda Stone")]
         self.assertEqual((award["date"], award["publisher"]), ("2022", "UK Data Awards"))
 
+    def test_companies_publishers_and_issuers_are_not_people(self):
+        prof = profile("Tobias", "Renn", "tobias-renn-22", "x",
+            projects=[{"title": "Cookie banner rebuild", "members": ["Una Fairweather"],
+                       "associatedCompany": {"name": "Northwind Grocers",
+                                             "linkedinUrl": "https://www.linkedin.com/company/northwind"},
+                       "client": {"name": "Some Client Ltd"},
+                       "sponsor": {"name": "A School", "url": "https://www.linkedin.com/school/a-school/"},
+                       "lead": {"name": "Wren Castellan", "url": "https://www.linkedin.com/in/wren-c"}}],
+            publications=[{"title": "Consent at scale", "publisher": {"name": "Journal of Synthetic Data"},
+                           "organization": {"fullName": "Not A Person"}, "authors": [{"name": "Quentin Marsh"}]}],
+            honorsAndAwards=[{"title": "Privacy Team of the Year", "issuer": {"name": "UK Data Awards"},
+                              "issuerLogo": {"name": "logo"}, "inventor": "Sven Achterberg"}])
+        names = sorted(r["name"] for r in engine.extract_warm_paths(self.DM, prof, "ref"))
+        self.assertEqual(names, ["Quentin Marsh", "Sven Achterberg", "Una Fairweather", "Wren Castellan"])
+
     def test_dedupe_per_type_person_title(self):
         item = {"title": "Same paper", "authors": ["Quentin Marsh", "Quentin Marsh"]}
         prof = profile("Tobias", "Renn", "tobias-renn-22", "x", publications=[item, dict(item)])
@@ -452,7 +544,7 @@ class BatchTests(EngineCase):
         state = self.run_engine(rows, cap=0.0)          # cap 0: only the free tool can be called
         requests = self.lines("requests.jsonl")
         self.assertEqual(len(requests), 3000)           # 1,500 x (1a + 1b); 1c is not free
-        self.assertEqual(len(self.lines("replies.jsonl")), 3000)
+        self.assertEqual(len(self.outcomes()), 3000)
         per_batch = {}
         for r in requests:
             per_batch[r["batch"]] = per_batch.get(r["batch"], 0) + 1
@@ -472,14 +564,20 @@ class BatchTests(EngineCase):
         for b in sorted(per_batch)[1:]:
             self.assertGreater(first_start[b], last_end[b - 1])
         self.assertEqual(state["spent"], 0)
+        # user change C: 1c does not fit under cap 0, so every company is marked cap_reached and the run ends
+        self.assertEqual({c["step1"] for c in state["companies"]}, {"cap_reached"})
+        self.assertTrue(all(j["done"] for j in state["jobs"]))
+        _, rows_out = self.table("buyers_final.csv")
+        self.assertEqual(len(rows_out), 1500)
+        self.assertIn("step 1 cap_reached", rows_out[0]["notes"])
+        self.assertEqual(rows_out[7]["Company name"], "Synthetic Co 0007")       # input order kept
 
     def test_spend_cap_is_never_exceeded(self):
-        self.resolve_ok()
+        rows = self.distinct_companies("ABCDEFGH")
         rows_out = [person_row("Person %d" % i, "Store Manager", "person-%d" % i) for i in range(25)]
         self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE,
                                                  people_out("Northwind Grocers", "northwind-grocers", rows_out),
                                                  micro=25000))
-        rows = [dict(ROW_A, **{"Company name": "Northwind Grocers %s" % x}) for x in "ABCDEFGH"]
         state = self.run_engine(rows, cap=0.06)          # hold 0.025 per people call: only 2 fit
         people_calls = self.fake.keys_for(OB, PEOPLE)
         self.assertEqual(len(people_calls), 2)
@@ -494,7 +592,53 @@ class BatchTests(EngineCase):
         self.assertLessEqual(sum(float(r["cost_usd"]) for r in ledger), 0.06 + 1e-9)
         running = [float(r["spent_usd_after"]) for r in ledger]
         self.assertTrue(all(x <= 0.06 + 1e-9 for x in running))
-        self.assertTrue(os.path.isfile(self.path("buyers_final.csv")))
+        _, buyers = self.table("buyers_final.csv")
+        self.assertEqual(sum("step 2 cap_reached" in b["notes"] for b in buyers), 8)   # user change C: marked, not parked
+        self.assertEqual([c["step2"] for c in state["companies"]].count("cap_reached"), 8)
+        self.assertTrue(all(j["done"] for j in state["jobs"]))          # nobody is parked: the run ended normally
+        with open(self.path("summary.json")) as f:
+            self.assertEqual(json.load(f)["end_reason"], "done")
+
+    def test_receipt_above_hold_stops_further_calls(self):
+        # per-result endpoints can bill above the hold: the engine then sends nothing that no longer fits
+        rows = self.distinct_companies("ABCD")
+        self.fake.on(OB, PEOPLE, lambda p, k: ok(self.fake, OB, PEOPLE,
+                                                 people_out("Northwind Grocers", "northwind-grocers", []),
+                                                 micro=40000))
+        state = self.run_engine(rows, cap=0.05)          # 2 people calls fit by hold (2 x 0.025), billed 0.04 each
+        self.assertEqual(len(self.fake.keys_for(OB, PEOPLE)), 2)
+        self.assertEqual(state["spent"], 80000)          # the overage is the receipts', not a third call's
+        with open(self.path("ledger.csv"), newline="") as f:
+            ledger = list(csv.DictReader(f))
+        before = [float(r["spent_usd_after"]) - float(r["cost_usd"]) + float(r["hold_usd"]) for r in ledger]
+        self.assertTrue(all(x <= 0.05 + 1e-9 for x in before[:-1]))
+
+    def test_stuck_hold_stays_reserved_against_the_cap(self):
+        # A's people call is stuck: its hold stays reserved, so B's call (same hold) is not sent on top of it
+        rows = self.distinct_companies("AB")
+        n = {"a": 0}
+
+        def people(payload, key):
+            if ":c0001." in key:
+                n["a"] += 1
+                if n["a"] == 1:
+                    raise TimeoutError("timed out")
+            return ok(self.fake, OB, PEOPLE, people_out("Northwind Grocers", "northwind-grocers", []), micro=4000)
+
+        self.fake.on(OB, PEOPLE, people)
+        state = self.run_engine(rows, cap=0.045)
+        keys = self.fake.keys_for(OB, PEOPLE)
+        self.assertEqual(keys[:2], [K("c0001.2a.t1"), K("c0001.2a.t1")])    # B waited while A's hold was carried
+        self.assertIn(K("c0002.2a.t1"), keys[2:])                           # and ran once A settled at $0.004
+        with open(self.path("ledger.csv"), newline="") as f:
+            ledger = list(csv.DictReader(f))
+        self.assertEqual((ledger[2]["outcome"], ledger[2]["cost_source"], ledger[2]["cost_usd"]),
+                         ("stuck", "hold_carried", "0.000000"))
+        self.assertLessEqual(state["spent"], 45000)
+        self.assertEqual(state["carried"], 0)
+        with open(self.path("ledger.csv"), newline="") as f:
+            for r in csv.DictReader(f):                       # at send time: spent + carried + held + hold <= cap
+                self.assertLessEqual(float(r["spent_usd_after"]), 0.045 + 1e-9)
 
 
 class RawReplyTests(EngineCase):
@@ -510,17 +654,37 @@ class RawReplyTests(EngineCase):
         engine.HANDLERS["1a"] = exploding_parser
         state = self.run_engine([ROW_A], cap=0.0)
         on_disk = seen["lines_on_disk_when_parsing"]
-        self.assertEqual(len(on_disk), 1)                # the raw line was already there when the parser ran
-        self.assertEqual(on_disk[0]["response"]["output"]["company"]["name"], "Northwind Grocers")
-        line = self.lines("replies.jsonl")[0]
+        self.assertEqual([l["kind"] for l in on_disk], ["reply", "outcome"])   # on disk before the step parser ran
+        self.assertIn('"name": "Northwind Grocers"', on_disk[0]["response"])   # the raw text, as received
+        raw, line = self.lines("replies.jsonl")[0], self.outcomes()[0]
         for field in ("ts", "run_id", "task_id", "item_id", "step", "tool", "provider", "endpoint",
-                      "idempotency_key", "input", "http_status", "retry_after_header", "monid_run_id",
-                      "response", "outcome"):
+                      "idempotency_key", "input", "http_status", "retry_after_header", "response"):
+            self.assertIn(field, raw)
+        for field in ("monid_run_id", "outcome", "reply_line", "error", "retry_after"):
             self.assertIn(field, line)
         self.assertEqual((line["outcome"], line["task_id"], line["http_status"]), ("ok", "c0001.1a", 200))
         self.assertEqual(line["input"], {"body": {"domain": "northwindgrocers.co.uk"}})
         self.assertEqual(len(state["parse_errors"]), 1)  # the engine went on to the next tool
         self.assertEqual(self.lines("requests.jsonl")[0]["task_id"], "c0001.1a")
+
+    def test_raw_text_is_on_disk_before_json_decoding(self):
+        self.resolve_ok()
+        seen, real_parse = [], engine.parse_json
+
+        def spying_parse(text):
+            if os.path.exists(self.path("replies.jsonl")):
+                with open(self.path("replies.jsonl"), encoding="utf-8") as f:
+                    seen.append((text, f.read()))
+            return real_parse(text)
+
+        engine.parse_json = spying_parse
+        try:
+            self.run_engine([ROW_A], cap=0.0)
+        finally:
+            engine.parse_json = real_parse
+        text, on_disk = seen[0]                              # the first decode of a reply in this run
+        self.assertIn('"status": "COMPLETED"', text)
+        self.assertEqual(json.loads(on_disk.splitlines()[-1])["response"], text)   # already written and fsync'd
 
     def test_non_json_reply_is_kept_as_raw_text(self):
         calls = []
@@ -531,7 +695,7 @@ class RawReplyTests(EngineCase):
 
         self.fake.transport = transport
         self.run_engine([ROW_A], cap=0.0)
-        lines = self.lines("replies.jsonl")
+        lines = self.outcomes()
         self.assertEqual(lines[0]["response"], "<html>gateway says hello</html>")
         self.assertEqual(lines[0]["outcome"], "error")
 
@@ -555,7 +719,7 @@ class RawReplyTests(EngineCase):
         strip = lambda rows: [{k: v for k, v in r.items() if k != "run_id"} for r in rows]
         self.assertEqual(strip(rows1), strip(rows2))
         self.assertEqual([r["dm_full_name"] for r in rows2], ["Tobias Renn", "Maren Holt", "Ilse Varga"])
-        self.assertEqual(len(self.lines("replies.jsonl", "t1")), 2)  # raw file of run 1 untouched
+        self.assertEqual(len(self.outcomes("t1")), 2)                # raw file of run 1 untouched
 
 
 class StuckAndErrorTests(EngineCase):
@@ -574,9 +738,9 @@ class StuckAndErrorTests(EngineCase):
         posts = self.fake.posts
         self.assertEqual(len(posts), 2)
         self.assertEqual(posts[0]["key"], posts[1]["key"])           # SAME idempotency key
-        self.assertEqual(posts[0]["key"], "t1:c0001.1a:1")
+        self.assertEqual(posts[0]["key"], K("c0001.1a"))
         self.assertGreaterEqual(posts[1]["t"] - posts[0]["t"], 60)
-        self.assertEqual([l["outcome"] for l in self.lines("replies.jsonl")], ["stuck", "ok"])
+        self.assertEqual([l["outcome"] for l in self.outcomes()], ["stuck", "ok"])
         self.assertEqual(state["companies"][0]["step1"], "ok")
 
     def test_two_stuck_retries_then_next_tool(self):
@@ -588,7 +752,7 @@ class StuckAndErrorTests(EngineCase):
         self.fake.on(OB, RESOLVE, route)
         self.run_engine([ROW_A], cap=0.0)
         keys = self.fake.keys_for(OB, RESOLVE)
-        self.assertEqual(keys, ["t1:c0001.1a:1"] * 3 + ["t1:c0001.1b:1"])   # first try + 2 stuck retries, then 1b
+        self.assertEqual(keys, [K("c0001.1a")] * 3 + [K("c0001.1b")])   # first try + 2 stuck retries, then 1b
         times = [p["t"] for p in self.fake.posts]
         self.assertGreaterEqual(times[1] - times[0], 60)
         self.assertGreaterEqual(times[2] - times[1], 60)
@@ -603,8 +767,8 @@ class StuckAndErrorTests(EngineCase):
         self.fake.on(APIFY, BY_NAME, async_apify(self.fake, lambda body: [prof], polls_before_done=polls_needed))
         state = self.run_engine([ROW_A], cap=1.0)
         apify_posts = self.fake.keys_for(APIFY, BY_NAME)
-        self.assertEqual(apify_posts, ["t1:c0001.d1.3a:1"])          # one POST only: the retry polls the runId
-        outcomes = [(l["task_id"], l["outcome"]) for l in self.lines("replies.jsonl") if l["step"] == 3]
+        self.assertEqual(apify_posts, [K("c0001.d1.3a")])          # one POST only: the retry polls the runId
+        outcomes = [(l["task_id"], l["outcome"]) for l in self.outcomes() if l["step"] == 3]
         self.assertEqual(outcomes, [("c0001.d1.3a", "stuck"), ("c0001.d1.3a", "ok")])
         self.assertEqual(self.lines("requests.jsonl")[-1]["poll_only_run_id"], self.fake.gets[0]["run_id"])
         self.assertEqual(state["companies"][0]["dms"][0]["step3"], "ok")
@@ -619,7 +783,7 @@ class StuckAndErrorTests(EngineCase):
 
         self.fake.on(OB, RESOLVE, route)
         self.run_engine([ROW_A], cap=0.0)
-        self.assertEqual(self.fake.keys_for(OB, RESOLVE), ["t1:c0001.1a:1", "t1:c0001.1a:2", "t1:c0001.1b:1"])
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a"), K("c0001.1a", 2), K("c0001.1b")])
         self.assertGreaterEqual(self.fake.posts[1]["t"] - self.fake.posts[0]["t"], 60)
 
     def test_400_moves_to_next_tool_at_once(self):
@@ -630,7 +794,7 @@ class StuckAndErrorTests(EngineCase):
 
         self.fake.on(OB, RESOLVE, route)
         self.run_engine([ROW_A], cap=0.0)
-        self.assertEqual(self.fake.keys_for(OB, RESOLVE), ["t1:c0001.1a:1", "t1:c0001.1b:1"])
+        self.assertEqual(self.fake.keys_for(OB, RESOLVE), [K("c0001.1a"), K("c0001.1b")])
         self.assertEqual(self.fake.posts[1]["t"], self.fake.posts[0]["t"])
 
 
@@ -650,9 +814,12 @@ class RateLimitTests(EngineCase):
         state = self.run_engine([ROW_A], cap=0.0)
         self.assertEqual(state["paused_until"]["outbound.dev__companies-resolve"], t0 + 90)
         posts = self.fake.posts
-        self.assertEqual(posts[0]["key"], posts[1]["key"])           # the task stays on the tool
+        # the task stays on the tool, with a NEW key (the same key would replay a stored 429)
+        self.assertEqual([p["key"] for p in posts], [K("c0001.1a"), K("c0001.1a", 2)])
         self.assertGreaterEqual(posts[1]["t"] - posts[0]["t"], 90)
+        self.assertLess(posts[1]["t"] - posts[0]["t"], 90 + 2 * CFG["idle_poll_s"])
         self.assertEqual(self.lines("replies.jsonl")[0]["retry_after_header"], "30")
+        self.assertEqual(state["spent"], 0)
         self.assertFalse(os.path.exists(self.path("needs_decision.json")))
 
     def test_429_without_number_pauses_120s(self):
@@ -738,7 +905,7 @@ class RateLimitTests(EngineCase):
 
         self.clock.on_sleep = decide
         state = self.run_engine([ROW_A], cap=1.0, minutes=30)
-        self.assertEqual(self.fake.keys_for("mrscraper", "/serp/google"), ["t1:c0001.1c:1"] * 2)
+        self.assertEqual(self.fake.keys_for("mrscraper", "/serp/google"), [K("c0001.1c"), K("c0001.1c", 2)])
         self.assertEqual(state["blocked"], {})
         self.assertEqual(state["companies"][0]["step1"], "failed")
         self.assertEqual(state["companies"][0]["step2"], "failed")  # went on to step 2 by domain
@@ -782,11 +949,11 @@ class BellTests(EngineCase):
         self.fake.on(OB, RESOLVE, slow)
         self.fake.on(OB, PEOPLE, lambda p, k: self.fail("a new batch started after the bell"))
         state = self.run_engine([ROW_A, ROW_B], cap=5.0, minutes=60)
-        replies = self.lines("replies.jsonl")
+        replies = self.outcomes()
         self.assertEqual([r["outcome"] for r in replies], ["ok", "ok"])   # the batch in flight finished
         self.assertEqual(state["batch_no"], 1)
         header, rows = self.table("buyers_final.csv")
-        self.assertEqual(header, CFG["buyers_columns"])
+        self.assertEqual(header, ["run_id"] + HEADER + ENGINE_COLUMNS)
         self.assertEqual(len(rows), 2)
         self.assertIn("not finished", rows[0]["notes"])
         with open(self.path("summary.json")) as f:
@@ -802,7 +969,7 @@ class BellTests(EngineCase):
         self.fake.on(OB, RESOLVE, route)
         state = self.run_engine([ROW_A, ROW_B], cap=5.0, stop=stop)
         self.assertEqual(state["batch_no"], 1)
-        self.assertEqual(len(self.lines("replies.jsonl")), 2)
+        self.assertEqual(len(self.outcomes()), 2)
         self.assertTrue(os.path.isfile(self.path("warm_paths.csv")))
 
 
@@ -913,12 +1080,18 @@ class EndToEndTests(EngineCase):
         state = self.run_engine([ROW_A, ROW_B], cap=5.0)
 
         header, buyers = self.table("buyers_final.csv")
+        # user change A: run_id, then EVERY input column with its original header, then the engine's columns
         self.assertEqual(header, [
-            "run_id", "company_name", "domain", "industry", "uk_hq_city", "company_linkedin_url",
+            "run_id", "Account", "Domain", "Industry", "UK HQ city", "Employees", "OneTrust user (Y/N + evidence)",
+            "Top intent topics & scores (dates)", "Other triggers", "Intent tier", "ZoomInfo company ID",
+            "Already in DPG prospecting files?", "company_linkedin_url",
             "company_linkedin_source", "dm_rank", "tier", "tier_name", "title_family", "dm_full_name",
             "dm_first_name", "dm_last_name", "dm_title", "dm_linkedin_url", "dm_location", "dm_headline",
             "dm_summary", "dm_found_by", "profile_found_by", "warm_path_count", "notes"])
-        self.assertEqual([(b["company_name"], b["dm_rank"], b["dm_full_name"], b["title_family"]) for b in buyers], [
+        for b in buyers:                                   # carried through unchanged (even the odd spaces)
+            src = ROW_A if b["Account"] == ROW_A["Account"] else ROW_B
+            self.assertEqual({k: b[k] for k in HEADER}, src)
+        self.assertEqual([(b["Account"], b["dm_rank"], b["dm_full_name"], b["title_family"]) for b in buyers], [
             ("Northwind Grocers Ltd", "1", "Tobias Renn", "Head of Privacy"),
             ("Northwind Grocers Ltd", "2", "Maren Holt", "Data Protection Officer"),
             ("Northwind Grocers Ltd", "3", "Ilse Varga", "Privacy Counsel"),
@@ -966,11 +1139,11 @@ class EndToEndTests(EngineCase):
         self.assertEqual(got["Edda Stone"]["relationship_type"], "award_co_recipient")
 
         # evidence points at the raw reply line the profile came from
-        replies = self.lines("replies.jsonl")
+        replies = self.outcomes()
         run_id, ref = got["Petra Lind"]["evidence"].split("/replies.jsonl:")
-        src = replies[int(ref) - 1]
-        self.assertEqual((run_id, src["task_id"], src["outcome"]), ("t1", "c0001.d1.3a", "ok"))
-        self.assertEqual(src["response"]["output"][0]["givenRecommendations"][0]["givenTo"], "Petra Lind")
+        src = self.lines("replies.jsonl")[int(ref) - 1]
+        self.assertEqual((run_id, src["task_id"], src["kind"]), ("t1", "c0001.d1.3a", "poll"))
+        self.assertEqual(json.loads(src["response"])["output"][0]["givenRecommendations"][0]["givenTo"], "Petra Lind")
 
         # exact request bodies (spot checks against the spec)
         by_task = {r["task_id"]: r for r in self.lines("requests.jsonl")}
@@ -1007,7 +1180,7 @@ class EndToEndTests(EngineCase):
 
         # every POST carried the idempotency key, the tag and maxCost = hold
         for p in self.fake.posts:
-            self.assertRegex(p["key"], r"^t1:[cp]\d+(\.d\d)?\.\d[a-z](\.t\d)?:\d+$")
+            self.assertRegex(p["key"], r"^t1:n:[cp]\d+(\.d\d)?\.\d[a-z](\.t\d)?:\d+$")
             self.assertEqual(p["payload"]["tag"], "t1")
             self.assertIn("maxCost", p["payload"])
             self.assertNotIn("Authorization", p["headers"])        # no MONID_API_KEY in the test environment
@@ -1033,11 +1206,16 @@ class EndToEndTests(EngineCase):
         self.assertEqual(summary["steps"]["3"], {"ok": 4})
         self.assertEqual(summary["steps"]["4"], {"failed": 1, "ok": 3})
         self.assertTrue(any(l.startswith("batch 1 calls=2 ") for l in self.out))
+        # user change B: elapsed time only; nothing about time left
+        self.assertIn("elapsed_s", summary)
+        self.assertFalse([k for k in summary if "left" in k or "eta" in k.lower()])
+        self.assertTrue(all("elapsed=" in l and "left=" not in l for l in self.out if l.startswith("batch ")))
+        self.assertEqual((summary["carried_holds_usd"], summary["carried_holds"]), (0.0, 0))
 
     def test_async_202_poll_completed(self):
         self.world()
         self.run_engine([ROW_A], cap=5.0)
-        line = [l for l in self.lines("replies.jsonl") if l["task_id"] == "c0001.d1.3a"][0]
+        line = [l for l in self.outcomes() if l["task_id"] == "c0001.d1.3a"][0]
         self.assertEqual((line["http_status"], line["outcome"]), (200, "ok"))
         self.assertEqual(line["response"]["status"], "COMPLETED")
         self.assertIsInstance(line["response"]["output"], list)
@@ -1045,7 +1223,13 @@ class EndToEndTests(EngineCase):
         polls = [g for g in self.fake.gets if g["run_id"] == run_id]
         self.assertEqual(len(polls), 2)                              # RUNNING, then COMPLETED
         self.assertEqual(polls[1]["t"] - polls[0]["t"], CFG["poll_interval_s"])
-        self.assertEqual(len([k for k in self.fake.keys_for(APIFY, BY_NAME) if k == "t1:c0001.d1.3a:1"]), 1)
+        self.assertEqual(len([k for k in self.fake.keys_for(APIFY, BY_NAME) if k == K("c0001.d1.3a")]), 1)
+        self.assertEqual(CFG["poll_interval_s"], 10)
+        # the initial 202 body and every poll are raw lines of kind "poll"
+        raw = [l for l in self.lines("replies.jsonl") if l["task_id"] == "c0001.d1.3a"]
+        self.assertEqual([(l["kind"], l.get("http_status")) for l in raw],
+                         [("poll", 202), ("poll", 200), ("poll", 200), ("outcome", 200)])
+        self.assertEqual(json.loads(raw[0]["response"])["status"], "READY")
 
     def test_poll_429_waits_and_keeps_polling(self):
         self.resolve_ok()
@@ -1072,7 +1256,7 @@ class EndToEndTests(EngineCase):
         state = self.run_engine([ROW_B], cap=5.0)
         _, rows = self.table("buyers_final.csv")
         self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0]["company_name"], rows[0]["dm_full_name"], rows[0]["dm_rank"]),
+        self.assertEqual((rows[0]["Account"], rows[0]["dm_full_name"], rows[0]["dm_rank"]),
                          ("Brightwell Energy plc", "", ""))
         self.assertIn("no decision maker found", rows[0]["notes"])
         self.assertIn("step 1 failed", rows[0]["notes"])
@@ -1182,22 +1366,42 @@ class LockAndConfigTests(unittest.TestCase):
             engine.release_lock(lock)
             self.assertFalse(os.path.exists(lock))
 
-    def test_read_companies_csv_and_tsv(self):
+    def test_read_companies_csv_tsv_and_xlsx(self):
         with tempfile.TemporaryDirectory() as d:
             for name, sep in (("a.csv", ","), ("a.tsv", "\t")):
                 path = os.path.join(d, name)
                 with open(path, "w", newline="") as f:
                     w = csv.writer(f, delimiter=sep)
-                    w.writerow(CFG["input_columns"])
-                    w.writerow(["Northwind Grocers Ltd", "northwindgrocers.co.uk", "Retail", "Leeds"])
-                    w.writerow(["Brightwell Energy plc", "brightwell.example", "Energy", "Bristol"])
-                self.assertEqual(engine.read_companies(path), [ROW_A, ROW_B])
+                    w.writerow(HEADER)
+                    w.writerow([ROW_A[h] for h in HEADER])
+                    w.writerow([ROW_B[h] for h in HEADER][:-1])          # a short row, like the real file
+                self.assertEqual(engine.read_companies(path), [ROW_A, ROW_B])   # every column, values unchanged
                 self.assertEqual(engine.read_companies(path, limit=1), [ROW_A])
+            old = os.path.join(d, "old.csv")                               # `Company name` works like `Account`
+            with open(old, "w") as f:
+                f.write("Company name,Domain,Industry,UK HQ city\nNorthwind Grocers Ltd,northwind.example,Retail,Leeds\n")
+            rows = engine.read_companies(old)
+            self.assertEqual(engine.make_company(1, rows[0])["name"], "Northwind Grocers Ltd")
+            self.assertEqual(engine.make_company(1, ROW_A)["name"], "Northwind Grocers Ltd")
             bad = os.path.join(d, "bad.csv")
             with open(bad, "w") as f:
                 f.write("Company,Domain\nx,y\n")
             with self.assertRaises(SystemExit):
                 engine.read_companies(bad)
+            try:
+                import openpyxl
+            except ImportError:
+                self.skipTest("openpyxl not installed: .xlsx input not available")
+            book = openpyxl.Workbook()
+            book.active.append(HEADER)
+            book.active.append([ROW_A[h] for h in HEADER])
+            book.active.append([ROW_B[h] for h in HEADER])
+            xlsx = os.path.join(d, "a.xlsx")
+            book.save(xlsx)
+            got = engine.read_companies(xlsx)
+            self.assertEqual([r["Account"] for r in got], [ROW_A["Account"], ROW_B["Account"]])
+            self.assertEqual(list(got[0].keys()), HEADER)
+            self.assertEqual(got[0]["OneTrust user (Y/N + evidence)"], ROW_A["OneTrust user (Y/N + evidence)"])
 
     def test_guard_hook_denies_only_while_locked(self):
         src = os.path.join(ROOT, ".claude", "hooks", "guard_engine.py")

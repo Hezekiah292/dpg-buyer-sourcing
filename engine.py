@@ -20,6 +20,10 @@ Words used below:
   job   = one step for one item (holds the chain of stages and where it is)
   stage = one tool of the step's chain (e.g. "1a"); task_id = <item_id>.<stage>
   call  = one HTTP POST (plus its polls) made in a batch
+
+Time is used for three things only: the bell (--minutes: no new batch after it), the tool timeout
+(a call with no reply by then is stuck, retried 60 s later) and rate-limit breaks. Nothing else in
+this file plans, orders or skips work by time.
 """
 import argparse
 import concurrent.futures
@@ -43,6 +47,7 @@ ENGINE_PATH = os.path.join(BASE_DIR, "engine.py")
 APPROVED_PATH = os.path.join(BASE_DIR, "APPROVED")
 LOCK_PATH = os.path.join(BASE_DIR, "engine.lock")
 RUNS_DIR = os.path.join(BASE_DIR, "runs")
+START_NONCE = "%x%04x" % (int(time.time()), os.getpid() % 65536)   # fixed per process start (idempotency keys)
 
 # ---------------------------------------------------------------- 1. config + tiny helpers
 
@@ -101,14 +106,21 @@ def norm_name(s):
     return " ".join(s.split())
 
 
-def name_match(a, b):
-    """SPEC: drop the filler tokens; True if one string contains the other or token Jaccard >= 0.5."""
+def match_tokens(s):
+    """Tokens for name_match: possessive 's and a final plural s dropped, filler tokens dropped."""
+    s = re.sub(r"['\u2019`]s\b", "", (s or "").lower())
     drop = set(CFG["name_match_drop_tokens"])
-    ta = [t for t in norm_name(a).split() if t not in drop]
-    tb = [t for t in norm_name(b).split() if t not in drop]
+    tokens = [t for t in norm_name(s).split() if t not in drop]
+    return [t[:-1] if len(t) > 3 and t.endswith("s") else t for t in tokens]
+
+
+def name_match(a, b):
+    """True if one name's tokens appear, in order and whole, inside the other's, or token Jaccard >= 0.5.
+    Whole tokens only: "EE" does not match "Three UK", "Boots" does not match "Bootstrap Labs"."""
+    ta, tb = match_tokens(a), match_tokens(b)
     if not ta or not tb:
         return False
-    sa, sb = " ".join(ta), " ".join(tb)
+    sa, sb = " %s " % " ".join(ta), " %s " % " ".join(tb)
     if sa in sb or sb in sa:
         return True
     union = set(ta) | set(tb)
@@ -132,15 +144,18 @@ def same_domain(a, b):
     return bool(ra) and ra == rb
 
 
-LINKEDIN_RE = re.compile(r"(?:https?://)?(?:[a-z0-9-]+\.)?linkedin\.com/(in|company)/([^/?#\s\"'<>)\]]+)", re.I)
+# The slug stops at / ? # & ; = % whitespace, quotes and brackets (so "&rut=..." of a redirect is not swallowed).
+LINKEDIN_RE = re.compile(
+    r"(?<![\w.-])(?:https?://)?(?:[a-z0-9-]+\.)?linkedin\.com/(in|company)/([^/?#&;=%\s\"'<>()\[\]]+)", re.I)
 
 
 def normalize_linkedin(url):
-    """-> https://www.linkedin.com/in/<slug> or /company/<slug>; '' if it is not such a URL."""
-    m = LINKEDIN_RE.search(url or "")
+    """-> https://www.linkedin.com/in/<slug> or /company/<slug>; '' if it is not such a URL.
+    The input is URL-decoded first, so a redirect value like uddg=https%3A%2F%2Fuk.linkedin.com%2Fin%2Fx works."""
+    m = LINKEDIN_RE.search(urllib.parse.unquote(url or ""))
     if not m:
         return ""
-    return "https://www.linkedin.com/%s/%s" % (m.group(1).lower(), m.group(2))
+    return "https://www.linkedin.com/%s/%s" % (m.group(1).lower(), urllib.parse.quote(m.group(2), safe="-_.~"))
 
 
 def slug(url):
@@ -236,25 +251,39 @@ def append_line(state, name, obj):
         return state["line_no"][name]
 
 
+def parse_json(text):
+    try:
+        return json.loads(text) if isinstance(text, str) else None
+    except ValueError:
+        return None
+
+
 def load_raw_cache(state):
-    """Read every runs/*/replies.jsonl: successful replies go to the cache, every reply to the people index."""
+    """Read every runs/*/replies.jsonl. Raw lines (kind reply/poll) hold the response text; an "outcome"
+    line says how the call ended and which raw line is its final reply. Outcome ok -> cache.
+    Every reply JSON -> people index."""
     if not os.path.isdir(state["runs_dir"]):
         return
     for rid in sorted(os.listdir(state["runs_dir"])):
         path = os.path.join(state["runs_dir"], rid, "replies.jsonl")
         if not os.path.isfile(path):
             continue
+        bodies = {}
         with open(path, encoding="utf-8") as f:
             for n, raw in enumerate(f, 1):
-                try:
-                    line = json.loads(raw)
-                except ValueError:
+                line = parse_json(raw)
+                if not isinstance(line, dict):
                     continue
-                body = line.get("response")
-                if line.get("outcome") == "ok" and isinstance(body, dict):
-                    rk = request_key(line.get("provider", ""), line.get("endpoint", ""), line.get("input"))
-                    state["cache"][rk] = (body, "%s/replies.jsonl:%d" % (rid, n))
-                index_people(state, body)
+                if line.get("kind") == "outcome":
+                    body = bodies.get(line.get("reply_line"))
+                    if line.get("outcome") == "ok" and isinstance(body, dict):
+                        rk = request_key(line.get("provider", ""), line.get("endpoint", ""), line.get("input"))
+                        state["cache"][rk] = (body, "%s/replies.jsonl:%d" % (rid, line["reply_line"]))
+                    continue
+                body = parse_json(line.get("response"))
+                if isinstance(body, (dict, list)):
+                    bodies[n] = body
+                    index_people(state, body)
 
 
 URL_VALUE_RE = re.compile(r"^\s*(?:https?://)?(?:[a-z0-9-]+\.)?linkedin\.com/in/\S+\s*$", re.I)
@@ -275,7 +304,7 @@ def index_people(state, node):
             v = node.get(k)
             if isinstance(v, str) and v.strip():
                 # a SERP title looks like "Name - Role - Company | LinkedIn": the name is the first part
-                names.append(re.split(r"\s+[-–—|]\s+", v.strip())[0] if k == "title" else v)
+                names.append(name_part(v) if k == "title" else v)
         for a, b in CFG["index_name_pairs"]:
             if isinstance(node.get(a), str) and isinstance(node.get(b), str):
                 names.append(node[a] + " " + node[b])
@@ -309,15 +338,34 @@ def resolve_from_raw(state, person):
 SSL_CONTEXT = ssl.create_default_context()
 
 
+def read_by_deadline(resp, deadline, monotonic=time.monotonic):
+    """Read the whole body, but never past the total deadline of the call (connect + POST + read)."""
+    chunks = []
+    while True:
+        left = deadline - monotonic()
+        if left <= 0:
+            raise TimeoutError("no full reply by the call deadline")
+        try:
+            resp.fp.raw._sock.settimeout(left)     # CPython detail; without it the per-socket timeout still applies
+        except Exception:
+            pass
+        chunk = resp.read(65536)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
 def transport(method, url, headers, body_bytes, timeout):
     """The only place that touches the network. Tests replace it with a fake.
+    `timeout` is the total time for the whole call (connect, send, read), not only per socket wait.
     Returns (status, headers_dict, body_bytes). Raises TimeoutError / OSError on network trouble."""
+    deadline = time.monotonic() + timeout
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as r:
-            return r.status, dict(r.headers.items()), r.read()
+            return r.status, dict(r.headers.items()), read_by_deadline(r, deadline)
     except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers.items()), e.read()
+        return e.code, dict(e.headers.items()), read_by_deadline(e, deadline)
 
 
 def header(headers, name):
@@ -342,48 +390,61 @@ def base_headers():
     return h
 
 
-def decode_body(raw):
-    """bytes -> (json or None, text)."""
-    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
-    try:
-        return json.loads(text), text
-    except ValueError:
-        return None, text
+
 
 
 def is_final(body):
     return isinstance(body, dict) and body.get("status") in CFG["final_statuses"]
 
 
+def log_raw(state, call, kind, status, headers, raw, error=""):
+    """Append what came back, as raw text, BEFORE it is JSON-decoded or classified. -> (line number, text)
+    kind "reply" = the reply to a POST; kind "poll" = a 202 accepted body or anything a poll returned."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    line = append_line(state, "replies", {
+        "ts": now_iso(), "run_id": state["run_id"], "kind": kind, "batch": call["batch"],
+        "task_id": call["task_id"], "item_id": call["item_id"], "step": call["step"], "stage": call["stage"],
+        "tool": call["tool"], "provider": call["provider"], "endpoint": call["endpoint"],
+        "idempotency_key": call["idempotency_key"], "request_key": call["request_key"], "input": call["input"],
+        "http_status": status, "retry_after_header": header(headers, "Retry-After"),
+        "monid_run_id": call["monid_run_id"], "response": text, "error": error})
+    return line, text
+
+
 def poll_run(state, call, res, deadline, wait):
-    """Rule 10: GET /v1/runs/{runId} every 5 s until a final status or the tool timeout. Polls cost nothing."""
+    """Rule 10: GET /v1/runs/{runId} every 10 s until a final status or the tool timeout. Polls cost nothing.
+    The timeout counts from the POST; time spent waiting on a gateway 429 is added to it."""
     url = "%s/v1/runs/%s" % (CFG["api_base"], urllib.parse.quote(res["monid_run_id"], safe=""))
+    timeout = CFG["tools"][call["tool"]]["timeout_s"]
     while True:
         if wait:
-            state["sleep"](min(wait, max(0.0, deadline - state["clock"]())))
+            state["sleep"](wait)
         if state["clock"]() >= deadline:
             res["error"] = "timeout"
             return
         wait = CFG["poll_interval_s"]
         try:
-            status, headers, raw = state["transport"]("GET", url, base_headers(), None,
-                                                      max(1.0, deadline - state["clock"]()))
-        except Exception:
-            continue                      # a failed poll is not a failed run: keep polling until the timeout
-        if status == 429:                 # wait Retry-After and keep polling (no new charge)
-            wait = seconds(header(headers, "Retry-After")) or CFG["poll_interval_s"]
+            status, headers, raw = state["transport"]("GET", url, base_headers(), None, timeout)
+        except Exception as e:            # a failed poll is not a failed run: log it, keep polling
+            log_raw(state, call, "poll", None, {}, b"", error=repr(e))
             continue
-        body, text = decode_body(raw)
+        line, text = log_raw(state, call, "poll", status, headers, raw)
+        if status == 429:                 # gateway rate limit: wait Retry-After and keep polling (no new charge)
+            wait = seconds(header(headers, "Retry-After")) or CFG["poll_interval_s"]
+            deadline += wait              # this wait does not count toward the stuck timeout
+            continue
+        body = parse_json(text)
         if status == 200 and is_final(body):
-            res.update(http_status=status, headers=headers, body=body, text=text)
+            res.update(http_status=status, headers=headers, body=body, text=text, line=line)
             return
 
 
 def run_call(state, call):
-    """One call, in its own thread: POST (or poll-only for a stuck retry that has a runId), the polls,
-    then the raw reply line is appended and fsync'd BEFORE anything is parsed."""
+    """One call, in its own thread: POST (or poll-only for a stuck retry that has a runId), then the polls.
+    Every response is appended to replies.jsonl as raw text and fsync'd BEFORE it is decoded. At the end an
+    "outcome" line says how the call ended and which raw line holds its final reply."""
     tool = CFG["tools"][call["tool"]]
-    res = {"http_status": None, "headers": {}, "body": None, "text": "", "error": "",
+    res = {"http_status": None, "headers": {}, "body": None, "text": "", "error": "", "line": None,
            "monid_run_id": call["monid_run_id"]}
     try:
         deadline = state["clock"]() + tool["timeout_s"]
@@ -396,8 +457,9 @@ def run_call(state, call):
                                               "idempotency-key": call["idempotency_key"]})
             status, rheaders, raw = state["transport"]("POST", CFG["api_base"] + "/v1/run", headers,
                                                        json.dumps(payload).encode("utf-8"), tool["timeout_s"])
-            body, text = decode_body(raw)
-            res.update(http_status=status, headers=rheaders, body=body, text=text)
+            line, text = log_raw(state, call, "poll" if status == 202 else "reply", status, rheaders, raw)
+            body = parse_json(text)
+            res.update(http_status=status, headers=rheaders, body=body, text=text, line=line)
             if isinstance(body, dict) and body.get("runId"):
                 res["monid_run_id"] = body["runId"]
                 if 200 <= status < 300 and not is_final(body):
@@ -412,15 +474,13 @@ def run_call(state, call):
     except Exception as e:
         res["outcome"], res["retry_after"] = "error", None
         res["error"] = res["error"] or "classify: %r" % (e,)
-    res["line"] = append_line(state, "replies", {
-        "ts": now_iso(), "run_id": state["run_id"], "batch": call["batch"], "task_id": call["task_id"],
-        "item_id": call["item_id"], "step": call["step"], "stage": call["stage"], "tool": call["tool"],
-        "provider": call["provider"], "endpoint": call["endpoint"],
+    append_line(state, "replies", {
+        "ts": now_iso(), "run_id": state["run_id"], "kind": "outcome", "batch": call["batch"],
+        "task_id": call["task_id"], "item_id": call["item_id"], "step": call["step"], "stage": call["stage"],
+        "tool": call["tool"], "provider": call["provider"], "endpoint": call["endpoint"],
         "idempotency_key": call["idempotency_key"], "request_key": call["request_key"], "input": call["input"],
-        "http_status": res["http_status"], "retry_after_header": header(res["headers"], "Retry-After"),
-        "monid_run_id": res["monid_run_id"],
-        "response": res["body"] if res["body"] is not None else res["text"],
-        "error": res["error"], "outcome": res["outcome"]})
+        "http_status": res["http_status"], "monid_run_id": res["monid_run_id"], "reply_line": res["line"],
+        "retry_after": res["retry_after"], "error": res["error"], "outcome": res["outcome"]})
     return res
 
 
@@ -451,17 +511,20 @@ def classify(res):
     run_status = body.get("status")
     pr = body.get("providerResponse") if isinstance(body.get("providerResponse"), dict) else {}
     ps = pr.get("httpStatus") if isinstance(pr.get("httpStatus"), int) else 0
-    if s == 402 or body.get("errorCode") == "WALLET_INSUFFICIENT_FUNDS":
-        return "wallet", None
-    if s == 429 or ps == 429 or body.get("errorCode") == "RATE_LIMITED":
-        return "rate_limited", find_retry_after(res)
+    out = body.get("output") if isinstance(body.get("output"), dict) else {}
+    if s == 402 or body.get("errorCode") == "WALLET_INSUFFICIENT_FUNDS" or run_status == "BLOCKED":
+        return "wallet", None                       # wallet empty, or a workspace budget/wallet control said no
+    told_to_wait = seconds(out.get("retryAfterSeconds")) is not None \
+        or str(out.get("status")).lower() in CFG["rate_limit_output_statuses"]
+    if s == 429 or ps == 429 or body.get("errorCode") == "RATE_LIMITED" or told_to_wait:
+        return "rate_limited", find_retry_after(res)   # also a 200 whose output says "rate limited": never ok
     if s == 409:
         return "stuck", None                        # IDEMPOTENCY_KEY_IN_USE: repeat with the same key
     if 400 <= ps < 500:
         return "cant", None                         # provider 4xx other than 429
     if ps >= 500 or s == 408 or run_status in ("FAILED", "TIMED_OUT"):
         return "error", None
-    if run_status in ("BLOCKED", "STOPPED"):
+    if run_status == "STOPPED":
         return "cant", None
     if s >= 500:
         return "error", None
@@ -480,8 +543,9 @@ def ceil_micro(x):
     return int(x) if x == int(x) else int(x) + 1
 
 
-def reply_cost(res, hold):
-    """Rule 5: billing.reportedCost, else cost.value, else the hold. -> (micro-dollars, source)."""
+def reply_cost(res, hold, outcome=""):
+    """Rule 5: billing.reportedCost, else cost.value, else the hold. -> (micro-dollars, source)
+    A rate-limited or wallet-refused reply with no receipt costs 0, never the hold."""
     body = res["body"] if isinstance(res["body"], dict) else {}
     rc = (body.get("billing") or {}).get("reportedCost") if isinstance(body.get("billing"), dict) else None
     if isinstance(rc, dict) and isinstance(rc.get("value"), (int, float)):
@@ -491,6 +555,8 @@ def reply_cost(res, hold):
     cost = body.get("cost")
     if isinstance(cost, dict) and isinstance(cost.get("value"), (int, float)):
         return ceil_micro(cost["value"] * 1_000_000), "cost"
+    if outcome in ("rate_limited", "wallet"):
+        return 0, "no_charge"                       # refused before any work was done
     s = res["http_status"] or 0
     if 400 <= s < 500 and not body.get("runId"):
         return 0, "no_run"                          # Monid refused the request: no run exists, nothing charged
@@ -526,12 +592,14 @@ def build_2a(state, job, stage):
     # outbound.dev  /companies/people  ($0.001 per person returned)
     # {"body": {"company": <C>, "filters": {"keywords": <KW[tier]>, "job_title_levels": <LV[tier]>}, "limit": 25}}
     # <C> = {"linkedinUrl": "<step1 url>"} if step 1 succeeded, else {"domain": "<Domain>", "name": "<Company name>"}
-    # job_title_levels is left out for tier 1.
+    # job_title_levels is left out for tier 1. An empty domain or name is left out, never sent as "".
     c, tier = job["item"], str(stage["tier"])
     if c["step1"] == "ok":
         company = {"linkedinUrl": c["linkedin_url"]}
     else:
-        company = {"domain": c["domain"], "name": c["name"]}
+        company = {k: v for k, v in (("domain", c["domain"]), ("name", c["name"])) if v}
+    if not company:
+        return None
     filters = {"keywords": CFG["people_keywords"][tier]}
     if tier in CFG["people_levels"]:
         filters["job_title_levels"] = CFG["people_levels"][tier]
@@ -539,12 +607,15 @@ def build_2a(state, job, stage):
 
 
 def build_2b(state, job, stage):
-    # anyapi  /linkedin.search_leads  ($0.06), fallback only when 2a gave zero family-matched candidates
+    # anyapi  /linkedin.search_leads  ($0.06), fallback only
     # {"body": {"query": <Q[tier]>, "currentCompanies": ["<Company name with commas removed>"], "max_cost_usd": 0.06}}
+    # Precondition: EVERY 2a tier ended with a real reply or a real error, and gave zero family-matched
+    # candidates. A pause, a rate limit or a pending decision on 2a is never a reason to use 2b.
     c = job["item"]
-    if "use_2b" not in job:
-        job["use_2b"] = len(c["pool"]) == 0          # decided once, when 2a is over
-    if not job["use_2b"]:
+    if "use_2b" not in job:                           # decided once, when 2a is over
+        tiers_2a = sum(1 for s in job["stages"] if s["id"] == "2a")
+        job["use_2b"] = job["real_ends"].get("2a", 0) == tiers_2a and len(c["pool"]) == 0
+    if not job["use_2b"] or not c["name"]:
         return None
     return {"body": {"query": CFG["leads_queries"][str(stage["tier"])],
                      "currentCompanies": [c["name"].replace(",", "")],
@@ -564,9 +635,9 @@ def build_3a(state, job, stage):
     # apify  /harvestapi/linkedin-profile-search-by-name  ($0.008 per result, ASYNC)
     # {"body": {"profileScraperMode": "Full", "firstName": F, "lastName": L,
     #           "currentCompanies": ["<company linkedin https URL>"], "strictSearch": true, "maxItems": 3}}
-    # Skipped when there is no company LinkedIn URL.
+    # Skipped when there is no company LinkedIn URL, or no DM LinkedIn URL (no result could be matched).
     dm = job["item"]
-    if not dm["company"]["linkedin_url"] or not (dm["first_name"] and dm["last_name"]):
+    if not dm["linkedin_url"] or not dm["company"]["linkedin_url"] or not (dm["first_name"] and dm["last_name"]):
         return None
     return {"body": {"profileScraperMode": "Full", "firstName": dm["first_name"], "lastName": dm["last_name"],
                      "currentCompanies": [dm["company"]["linkedin_url"]], "strictSearch": True,
@@ -576,8 +647,9 @@ def build_3a(state, job, stage):
 def build_3b(state, job, stage):
     # apify  /harvestapi/linkedin-profile-search-by-name  ($0.008 per result, ASYNC)
     # {"body": {"profileScraperMode": "Full", "firstName": F, "lastName": L, "strictSearch": true, "maxItems": 5}}
+    # Skipped when the DM has no LinkedIn URL (no result could be matched, so nothing is paid for).
     dm = job["item"]
-    if not (dm["first_name"] and dm["last_name"]):
+    if not dm["linkedin_url"] or not (dm["first_name"] and dm["last_name"]):
         return None
     return {"body": {"profileScraperMode": "Full", "firstName": dm["first_name"], "lastName": dm["last_name"],
                      "strictSearch": True, "maxItems": CFG["profile_full_max_items_name"]}}
@@ -905,15 +977,22 @@ def all_strings(node):
     return []
 
 
+def name_part(title):
+    """"Name - Role - Company | LinkedIn" -> "Name"."""
+    return re.split(r"\s+[-\u2013\u2014|]\s+|\s*\|\s*", (title or "").strip())[0]
+
+
 def urls_near_name(person, text):
-    """Every linkedin.com/in/<slug> URL in a page whose nearby text contains the full name."""
-    text = urllib.parse.unquote(text)
+    """Every linkedin.com/in/<slug> URL in a page. name_equal is True when a piece of the nearby text
+    (link text, line, sentence part) IS the full name: exact normalized equality, never a substring."""
+    text = urllib.parse.unquote(text)                  # also decodes redirect links (uddg=https%3A%2F%2F...)
     want, n, results = norm_name(person["name"]), CFG["nearby_chars"], []
     for m in LINKEDIN_RE.finditer(text):
         if m.group(1).lower() != "in":
             continue
         near = text[max(0, m.start() - n):m.end() + n]
-        results.append((want in norm_name(near), m.group(0), near))
+        pieces = re.split(r"[\n\r\[\]()|\u00b7\u2022,.:;<>\"]|\s[-\u2013\u2014]\s", near)
+        results.append((any(norm_name(p) == want for p in pieces), m.group(0), near))
     return results
 
 
@@ -933,13 +1012,13 @@ def handle_4c(state, job, stage, body, ref):
 
 
 def handle_4d(state, job, stage, body, ref):
-    # output.organic[]: link, title (the title starts with the name)
+    # output.organic[]: link, title ("Name - Role - Company | LinkedIn": the name part must equal the name)
     p, want, results = job["item"], norm_name(job["item"]["name"]), []
     organic = output_dict(body).get("organic")
     for r in organic if isinstance(organic, list) else []:
         if isinstance(r, dict):
             title = as_text(r.get("title"))
-            results.append((norm_name(title).startswith(want), as_text(r.get("link")),
+            results.append((norm_name(name_part(title)) == want, as_text(r.get("link")),
                             title + " " + as_text(r.get("description"))))
     return set_person_url(p, pick_confident(p, results), "mrscraper")
 
@@ -971,12 +1050,17 @@ HANDLERS = {"1a": handle_1a, "1b": handle_1b, "1c": handle_1c, "2a": handle_2a, 
 
 # ---------------------------------------------------------------- 8. warm-path extraction
 
-def dict_person(d, skip_name_key):
-    """A dict is a person if it has a name key. -> {"name", "link", "headline"} or None."""
+def dict_person(d, in_people_list, is_item):
+    """Is this dict a person? -> {"name", "link", "headline"} or None.
+    Yes only if it has a /in/ link, or a person key (fullName, givenTo, author, firstName+lastName, ...),
+    or it sits under a people key (authors, inventors, members, ...). A dict whose only LinkedIn link is a
+    /company/ or /school/ page is an organization, never a person."""
+    strings = [v for v in d.values() if isinstance(v, str)]
+    link = next((u for u in (normalize_linkedin(v) for v in strings if "linkedin.com/in/" in v.lower()) if u), "")
+    if not link and any(re.search(r"linkedin\.com/(company|school)/", v, re.I) for v in strings):
+        return None
     name = ""
-    for k in CFG["walker_name_keys"]:
-        if k == "name" and skip_name_key:
-            continue
+    for k in CFG["walker_person_keys"]:
         if isinstance(d.get(k), str) and d[k].strip():
             name = d[k].strip()
             break
@@ -984,30 +1068,32 @@ def dict_person(d, skip_name_key):
         for a, b in CFG["walker_name_pairs"]:
             if isinstance(d.get(a), str) and isinstance(d.get(b), str) and (d[a] + d[b]).strip():
                 name = (d[a].strip() + " " + d[b].strip()).strip()
+    if not name and not is_item and (link or in_people_list) and isinstance(d.get("name"), str):
+        name = d["name"].strip()                       # a bare `name` counts only with a /in/ link or a people key
     if not name:
         return None
-    links = [normalize_linkedin(v) for v in d.values() if isinstance(v, str) and "linkedin.com/in/" in v.lower()]
-    return {"name": name, "link": next((u for u in links if u), ""),
-            "headline": first_text(d, CFG["walker_headline_keys"])}
+    return {"name": name, "link": link, "headline": first_text(d, CFG["walker_headline_keys"])}
 
 
-def walk_people(node, top_is_item=False):
-    """Generic walker: recurse through an item and return every person in it."""
+def walk_people(node, in_people_list=False, is_item=False):
+    """Generic walker: recurse through an item and return every person in it.
+    is_item: the node is the publication/patent/project/honor itself (its `name` is the item title)."""
     people = []
     if isinstance(node, list):
         for x in node:
-            people += walk_people(x)
+            people += walk_people(x, in_people_list)
     elif isinstance(node, dict):
-        # the top dict of a publication/patent/project/honor is the item itself: its `name` is the item title
-        person = dict_person(node, skip_name_key=top_is_item)
+        person = dict_person(node, in_people_list, is_item)
         if person:
             people.append(person)
         for k, v in node.items():
-            if (isinstance(v, list) and v and all(isinstance(x, str) for x in v)
-                    and re.search(CFG["walker_people_list_key_regex"], k, re.I)):
+            if re.search(CFG["walker_skip_key_regex"], k, re.I):
+                continue                               # company, organization, publisher, issuer, school, logo ...
+            people_key = bool(re.search(CFG["walker_people_list_key_regex"], k, re.I))
+            if people_key and isinstance(v, list) and v and all(isinstance(x, str) for x in v):
                 people += [{"name": x.strip(), "link": "", "headline": ""} for x in v if x.strip()]
             elif isinstance(v, (dict, list)):
-                people += walk_people(v)
+                people += walk_people(v, people_key)
     return people
 
 
@@ -1045,7 +1131,7 @@ def extract_warm_paths(dm, profile, evidence):
                 people = [{"name": item["givenBy"].strip(), "link": normalize_linkedin(as_text(item.get("givenByLink"))),
                            "headline": as_text(item.get("givenByHeadline"))}]
             else:
-                this_type, people = rtype, walk_people(item, top_is_item=not is_rec)
+                this_type, people = rtype, walk_people(item, in_people_list=is_rec, is_item=not is_rec)
             if is_rec:
                 ctx["title"] = ""
                 ctx["date"] = as_text(item.get("givenAt")) or ctx["date"]
@@ -1079,6 +1165,7 @@ def ctx_from_headline(headline, fallback):
 def end_step(state, job, accepted):
     """The step is over for this item (output found, or the chain ran out). Start what comes next."""
     job["done"] = True
+    settle_carry(state, job)
     item, step = job["item"], job["step"]
     if step == 1:
         item["step1"] = "ok" if accepted else "failed"
@@ -1093,6 +1180,19 @@ def end_step(state, job, accepted):
         item["step4"] = "ok" if accepted else "failed"
         if not accepted:
             item["source"] = "unresolved"
+
+
+def end_cap_reached(state, job):
+    """Spend cap: the next call of this item can never fit. Mark the step cap_reached and stop building
+    calls for the item (it is not parked silently; the mark shows in the output files)."""
+    job["done"] = True
+    settle_carry(state, job)
+    item, step = job["item"], job["step"]
+    item["step%d" % step] = "cap_reached"
+    if step == 4:
+        item["source"] = "cap_reached"
+    else:
+        item["notes"].append("step %d cap_reached: the spend cap leaves no room for the next call" % step)
 
 
 def end_step_2(state, company):
@@ -1148,23 +1248,40 @@ def end_step_3(state, dm, accepted):
 
 def new_job(state, item, step):
     job = {"seq": len(state["jobs"]), "item": item, "step": step, "stages": CFG["steps"][str(step)],
-           "pos": 0, "done": False, "raw_tried": False, "carry": 0}
+           "pos": 0, "done": False, "raw_tried": False, "carry": 0, "real_ends": {}}
     reset_stage(state, job)
     state["jobs"].append(job)
     return job
 
 
+def settle_carry(state, job):
+    """A stuck call whose retry will not be sent (the job moved on, ended, or got its output from the
+    cache): its reserved hold is booked as spent, because the run may still be charged. Never left carried."""
+    if not job["carry"]:
+        return
+    hold, stage = job["carry"], job["stages"][min(job["pos"], len(job["stages"]) - 1)]
+    state["spent"] += hold
+    state["carried"] -= hold
+    job["carry"] = 0
+    tool = CFG["tools"][stage["tool"]]
+    state["ledger"].writerow([now_iso(), state["run_id"], state["batch_no"], job["item"]["id"] + "." + stage_key(stage),
+                              stage["tool"], tool["provider"], tool["endpoint"], "", job.get("monid_run_id") or "",
+                              "stuck_settled", "%.6f" % usd(hold), "%.6f" % usd(hold), "hold",
+                              "%.6f" % usd(state["spent"])])
+
+
 def reset_stage(state, job):
     """Fresh counters for the stage the job now stands on."""
-    if job["carry"]:                                   # a stuck call we stop waiting for: count its hold as spent
-        state["spent"] += job["carry"]
-        state["carried"] -= job["carry"]
-    job.update(attempt=1, stuck_retries=0, error_retries=0, not_before=0.0, monid_run_id=None, carry=0,
-               input=None)
+    settle_carry(state, job)
+    job.update(attempt=1, stuck_retries=0, error_retries=0, not_before=0.0, monid_run_id=None, input=None)
 
 
-def advance(state, job):
-    """Move to the next tool of the chain; a chain that runs out ends the step as failed."""
+def advance(state, job, real=True):
+    """Move to the next tool of the chain; a chain that runs out ends the step as failed.
+    real=True: the tool really answered or really failed (not: skipped because it had nothing to send)."""
+    if real:
+        sid = job["stages"][job["pos"]]["id"]
+        job["real_ends"][sid] = job["real_ends"].get(sid, 0) + 1
     job["pos"] += 1
     reset_stage(state, job)
     if job["pos"] >= len(job["stages"]):
@@ -1212,6 +1329,8 @@ def prepare_job(state, job):
         return "progress", None
     if key in state["blocked"]:                        # waiting for a decision: switch to the next tool if any
         for i in range(job["pos"] + 1, len(job["stages"])):
+            if job["stages"][i].get("fallback"):
+                break                                  # never jump into a fallback (2b): its precondition is not met
             other = tool_key(job["stages"][i]["tool"])
             if other not in state["blocked"] and other not in state["skipped"]:
                 job["pos"] = i
@@ -1221,11 +1340,11 @@ def prepare_job(state, job):
     if job["input"] is None:
         job["input"] = BUILDERS[stage["id"]](state, job, stage)
         if job["input"] is None:
-            advance(state, job)
+            advance(state, job, real=False)
             return "progress", None
     tool = CFG["tools"][stage["tool"]]
     rk = request_key(tool["provider"], tool["endpoint"], job["input"])
-    if rk in state["cache"] and not job["monid_run_id"]:
+    if rk in state["cache"]:
         body, ref = state["cache"][rk]                 # raw cache: no call, cost 0, not counted in the 600
         state["cache_hits"] += 1
         apply_ok(state, job, body, ref)
@@ -1233,17 +1352,18 @@ def prepare_job(state, job):
     if "wallet" in state["blocked"]:
         return "wait", None
     if state["clock"]() < max(job["not_before"], state["paused_until"].get(key, 0.0)):
-        return "wait", None
+        return "wait", None                            # stuck/error retry wait, or the tool's rate-limit break
     task_id = job["item"]["id"] + "." + stage_key(stage)
     return "call", {"job": job, "task_id": task_id, "item_id": job["item"]["id"], "step": job["step"],
                     "stage": stage_key(stage), "tool": stage["tool"], "tool_key": key,
                     "provider": tool["provider"], "endpoint": tool["endpoint"], "input": job["input"],
                     "request_key": rk, "hold": to_micro(tool["hold"]), "monid_run_id": job["monid_run_id"],
-                    "idempotency_key": "%s:%s:%d" % (state["run_id"], task_id, job["attempt"])}
+                    "idempotency_key": "%s:%s:%s:%d" % (state["run_id"], state["nonce"], task_id, job["attempt"])}
 
 
 def build_batch(state):
-    """Every ready task across all steps, in step order 4, 3, 2, 1, capped at 600 and by the spend cap."""
+    """Every ready task across all steps, in step order 4, 3, 2, 1, capped at 600 and by the spend cap.
+    No time planning here: a task is in if it is ready, fits in the 600 and fits under the cap."""
     order = {s: i for i, s in enumerate(CFG["batch_step_order"])}
     batch, held, keys, chosen = [], 0, set(), set()
     moved = True
@@ -1259,17 +1379,19 @@ def build_batch(state):
                 continue
             if call["request_key"] in keys:
                 continue                               # same request already in this batch: reuse its reply next round
-            carry = job["carry"]
-            if state["spent"] + state["carried"] - carry + held + call["hold"] > state["cap"]:
-                state["cap_blocked"] += 1
-                continue                               # spend cap: spent + held_in_batch + hold must be <= cap
-            state["carried"] -= carry
-            job["carry"] = 0
-            held += call["hold"]
+            hold = call["hold"]
+            carried = state["carried"] - job["carry"]  # this job's own stuck hold is the hold of this retry
+            if state["spent"] + hold > state["cap"]:
+                end_cap_reached(state, job)            # can never fit: mark cap_reached, no more calls for this item
+                moved = True
+                continue
+            if state["spent"] + carried + held + hold > state["cap"]:
+                continue                               # spend cap: spent + carried + held_in_batch + hold <= cap
+            state["carried"], job["carry"] = carried, 0
+            held += hold
             keys.add(call["request_key"])
             chosen.add(job["seq"])
             batch.append(call)
-    state["held"] = held
     return batch
 
 
@@ -1295,7 +1417,7 @@ def process_result(state, call, res, counts):
     """Settle the cost, then act on the outcome (rules 5, 7, 8, 9)."""
     job, hold, outcome = call["job"], call["hold"], res["outcome"]
     now = state["clock"]()
-    ref = "%s/replies.jsonl:%d" % (state["run_id"], res["line"])
+    ref = "%s/replies.jsonl:%s" % (state["run_id"], res["line"])
     counts[outcome] = counts.get(outcome, 0) + 1
     will_retry_stuck = outcome == "stuck" and job["stuck_retries"] < CFG["stuck_max_retries"]
     if will_retry_stuck:
@@ -1305,7 +1427,7 @@ def process_result(state, call, res, counts):
     elif outcome == "stuck":
         cost, source = hold, "hold"
     else:
-        cost, source = reply_cost(res, hold)
+        cost, source = reply_cost(res, hold, outcome)
     state["spent"] += cost
     state["ledger"].writerow([now_iso(), state["run_id"], call["batch"], call["task_id"], call["tool"],
                               call["provider"], call["endpoint"], call["idempotency_key"],
@@ -1335,13 +1457,17 @@ def process_result(state, call, res, counts):
         else:
             advance(state, job)
     elif outcome == "rate_limited":                    # the task stays on this tool and runs after the break
+        job["attempt"] += 1                            # NEW key: the same key would replay the stored 429 forever
+        job["monid_run_id"] = None
         retry_after = res["retry_after"]
         if retry_after is not None and retry_after > CFG["rate_limit_decision_over_s"]:
             need_decision(state, call["tool_key"], call["tool"], retry_after)
         else:
             wait = (CFG["rate_limit_default_s"] if retry_after is None else retry_after) + CFG["rate_limit_extra_s"]
             state["paused_until"][call["tool_key"]] = max(state["paused_until"].get(call["tool_key"], 0.0), now + wait)
-    elif outcome == "wallet":                          # pause ALL new calls until a person decides
+    elif outcome == "wallet":                          # 402 / BLOCKED: pause ALL new calls until a person decides
+        job["attempt"] += 1                            # NEW key for the retry after "resume"
+        job["monid_run_id"] = None
         need_decision(state, "wallet", "wallet", None)
 
 
@@ -1382,20 +1508,7 @@ def read_decisions(state):
             state["out"]("DECISION %s %s" % (key, action))
 
 
-def next_wake(state):
-    """Seconds until a waiting job could run again; None if nothing is waiting on time or on a decision."""
-    now, best = state["clock"](), None
-    for job in state["jobs"]:
-        if job["done"]:
-            continue
-        key = tool_key(job["stages"][job["pos"]]["tool"])
-        if key in state["blocked"] or "wallet" in state["blocked"]:
-            wait = CFG["decision_poll_s"]
-        else:
-            wait = max(job["not_before"], state["paused_until"].get(key, 0.0)) - now
-        if wait > 0 and (best is None or wait < best):
-            best = wait
-    return best
+
 
 
 # ---------------------------------------------------------------- 11. output files
@@ -1418,30 +1531,31 @@ def write_csv(path, columns, rows):
 
 
 def company_dms(company):
-    """Final DMs, or (step 2 not over yet) the best candidates held so far."""
-    if company["step2"] != "pending":
+    """Final DMs, or (step 2 not over) the best candidates held so far, with a note saying so."""
+    if company["step2"] in ("ok", "failed"):
         return company["dms"], []
     top = rank(company["pool"])[:CFG["max_dms"]]
-    return [make_dm(company, c, n) for n, c in enumerate(top, 1)], ["step 2 not finished (time bell, cap or pause)"]
+    note = [] if company["step2"] == "cap_reached" else ["step 2 not finished"]
+    return [make_dm(company, c, n) for n, c in enumerate(top, 1)], note
 
 
 def write_outputs(state):
-    """buyers_final.csv and warm_paths.csv, rewritten after every batch and at the end."""
+    """buyers_final.csv and warm_paths.csv, rewritten after every batch and at the end.
+    Rows are in input order, then dm_rank. Every input column is carried through unchanged."""
     buyers, warm = [], []
     for c in state["companies"]:
-        base = {"run_id": state["run_id"], "company_name": c["name"], "domain": c["domain"],
-                "industry": c["industry"], "uk_hq_city": c["city"], "company_linkedin_url": c["linkedin_url"],
-                "company_linkedin_source": c["linkedin_source"]}
+        base = dict(c["row"], run_id=state["run_id"], company_linkedin_url=c["linkedin_url"],
+                    company_linkedin_source=c["linkedin_source"])
         dms, extra_notes = company_dms(c)
         notes = c["notes"] + extra_notes
         if c["step1"] == "pending":
-            notes = notes + ["step 1 not finished (time bell, cap or pause)"]
+            notes = notes + ["step 1 not finished"]
         if not dms:
             buyers.append(dict(base, notes="; ".join(notes or ["no decision maker found"])))
         for dm in dms:
             dm_notes = notes + dm["notes"]
             if dm["step3"] == "pending":
-                dm_notes = dm_notes + ["step 3 not finished (time bell, cap or pause)"]
+                dm_notes = dm_notes + ["step 3 not finished"]
             buyers.append(dict(
                 base, dm_rank=dm["rank"], tier=dm["tier"], tier_name=CFG["tier_names"][str(dm["tier"])],
                 title_family=dm["family"], dm_full_name=dm["full_name"], dm_first_name=dm["first_name"],
@@ -1455,8 +1569,10 @@ def write_outputs(state):
                     url, source = row["link"], "profile_link"
                 elif person and person["linkedin_url"]:
                     url, source = person["linkedin_url"], person["source"]
+                elif person and person["step4"] == "pending":
+                    url, source = "", "not_finished"       # step 4 did not finish (bell, pause or decision)
                 else:
-                    url, source = "", "unresolved"
+                    url, source = "", (person["source"] if person else "") or "unresolved"
                 warm.append({
                     "run_id": state["run_id"], "company_name": c["name"], "company_linkedin_url": c["linkedin_url"],
                     "dm_rank": dm["rank"], "dm_full_name": dm["full_name"], "dm_title": dm["title"],
@@ -1467,7 +1583,8 @@ def write_outputs(state):
                     "item_title": row["title"], "item_date": row["date"],
                     "item_publisher_or_issuer": row["publisher"], "item_description": row["description"],
                     "item_url": row["url"], "item_extra": row["extra"], "evidence": row["evidence"]})
-    write_csv(os.path.join(state["run_dir"], "buyers_final.csv"), CFG["buyers_columns"], buyers)
+    columns = ["run_id"] + state["input_columns"] + CFG["buyers_columns"]
+    write_csv(os.path.join(state["run_dir"], "buyers_final.csv"), columns, buyers)
     write_csv(os.path.join(state["run_dir"], "warm_paths.csv"), CFG["warm_columns"], warm)
     return len(buyers), len(warm)
 
@@ -1483,10 +1600,11 @@ def step_states(state):
 def status_of(state, counts, calls):
     return {"run_id": state["run_id"], "time": now_iso(), "batch": state["batch_no"], "calls_in_batch": calls,
             "outcomes_in_batch": counts, "total_calls": state["total_calls"], "cache_hits": state["cache_hits"],
-            "spent_usd": usd(state["spent"]), "held_usd": usd(state["carried"]), "cap_usd": usd(state["cap"]),
-            "seconds_left": max(0.0, state["deadline"] - state["clock"]()), "steps": step_states(state),
-            "paused_until": state["paused_until"], "needs_decision": list(state["blocked"]),
-            "skipped_tools": sorted(state["skipped"]), "parse_errors": state["parse_errors"][-20:]}
+            "spent_usd": usd(state["spent"]), "carried_holds_usd": usd(state["carried"]),
+            "cap_usd": usd(state["cap"]), "elapsed_s": round(state["clock"]() - state["started"]),
+            "steps": step_states(state), "paused_until": state["paused_until"],
+            "needs_decision": list(state["blocked"]), "skipped_tools": sorted(state["skipped"]),
+            "parse_errors": state["parse_errors"][-20:]}
 
 
 def report_batch(state, counts, calls):
@@ -1494,31 +1612,54 @@ def report_batch(state, counts, calls):
     st = status_of(state, counts, calls)
     write_json(os.path.join(state["run_dir"], "status.json"), st)
     failed = counts.get("cant", 0) + counts.get("error", 0) + counts.get("wallet", 0)
-    state["out"]("batch %d calls=%d ok=%d failed=%d stuck=%d rate_limited=%d spent=$%.4f held=$%.4f left=%ds steps=%s"
-                 % (st["batch"], calls, counts.get("ok", 0), failed, counts.get("stuck", 0),
-                    counts.get("rate_limited", 0), st["spent_usd"], st["held_usd"], st["seconds_left"],
-                    compact(st["steps"])))
+    state["out"]("batch %d calls=%d ok=%d failed=%d stuck=%d rate_limited=%d spent=$%.4f held=$%.4f elapsed=%ds "
+                 "steps=%s" % (st["batch"], calls, counts.get("ok", 0), failed, counts.get("stuck", 0),
+                               counts.get("rate_limited", 0), st["spent_usd"], st["carried_holds_usd"],
+                               st["elapsed_s"], compact(st["steps"])))
 
 
 # ---------------------------------------------------------------- 12. main loop, lock, CLI
 
-def read_companies(path, limit=None):
-    """CSV/TSV with columns exactly: Company name, Domain, Industry, UK HQ city."""
+def read_table(path):
+    """-> list of rows (lists of cells). CSV or TSV; .xlsx too when openpyxl can be imported."""
+    if path.lower().endswith((".xlsx", ".xlsm")):
+        try:
+            import openpyxl
+        except ImportError:
+            raise SystemExit("reading .xlsx needs openpyxl; save the sheet as CSV instead")
+        book = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            return [["" if v is None else str(v) for v in r] for r in book.active.iter_rows(values_only=True)]
+        finally:
+            book.close()
     with open(path, newline="", encoding="utf-8-sig") as f:
         head = f.readline()
         f.seek(0)
-        reader = csv.DictReader(f, delimiter="\t" if "\t" in head else ",")
-        columns = [c.strip() for c in (reader.fieldnames or [])]
-        if columns != CFG["input_columns"]:
-            raise SystemExit("input columns must be exactly %s, got %s" % (CFG["input_columns"], columns))
-        rows = [{k.strip(): (v or "").strip() for k, v in r.items() if k} for r in reader]
-    rows = [r for r in rows if r["Company name"]]
+        return list(csv.reader(f, delimiter="\t" if "\t" in head else ","))
+
+
+def read_companies(path, limit=None):
+    """Input rows as dicts keyed by the file's own header names (every column is kept, unchanged).
+    Needed columns: the company name (`Account` or `Company name`) and `Domain`."""
+    table = [r for r in read_table(path) if any(str(c).strip() for c in r)]
+    columns = [str(c).strip() for c in table[0]] if table else []
+    while columns and not columns[-1]:
+        columns.pop()
+    if not any(c in columns for c in CFG["name_columns"]) or CFG["domain_column"] not in columns:
+        raise SystemExit("input needs a column %s and a column %r, got %s"
+                         % (" or ".join(map(repr, CFG["name_columns"])), CFG["domain_column"], columns))
+    rows = [dict(zip(columns, list(r) + [""] * len(columns))) for r in table[1:]]
+    rows = [r for r in rows if company_name_of(r)]
     return rows[:limit] if limit else rows
 
 
+def company_name_of(row):
+    return next((str(row[k]).strip() for k in CFG["name_columns"] if str(row.get(k) or "").strip()), "")
+
+
 def make_company(n, row):
-    return {"kind": "company", "id": "c%04d" % n, "name": row["Company name"], "domain": row["Domain"],
-            "industry": row["Industry"], "city": row["UK HQ city"], "linkedin_url": "", "linkedin_source": "",
+    return {"kind": "company", "id": "c%04d" % n, "row": row, "name": company_name_of(row),
+            "domain": str(row.get(CFG["domain_column"]) or "").strip(), "linkedin_url": "", "linkedin_source": "",
             "step1": "pending", "step2": "pending", "pool": [], "dms": [], "notes": []}
 
 
@@ -1531,18 +1672,22 @@ def open_append(path):
     return open(path, "a", encoding="utf-8"), lines
 
 
-def run_engine(rows, cap_usd, minutes, run_id, runs_dir=RUNS_DIR, transport_fn=None, clock=time.time,
-               sleep=time.sleep, stop=None, out=print):
+def run_engine(rows, cap_usd, minutes, run_id, runs_dir=None, transport_fn=None, clock=time.time,
+               sleep=time.sleep, stop=None, out=print, nonce=None):
     """The engine. Returns the state (tests read it). `transport_fn`, `clock` and `sleep` can be faked."""
+    runs_dir = runs_dir or RUNS_DIR
     run_dir = os.path.join(runs_dir, run_id)
     os.makedirs(os.path.join(run_dir, "decisions"), exist_ok=True)
-    state = {"run_id": run_id, "runs_dir": runs_dir, "run_dir": run_dir,
+    input_columns = []
+    for row in rows:
+        input_columns += [k for k in row if k not in input_columns]
+    state = {"run_id": run_id, "nonce": nonce or START_NONCE, "runs_dir": runs_dir, "run_dir": run_dir,
              "transport": transport_fn or transport, "clock": clock, "sleep": sleep, "out": out,
-             "stop": stop or threading.Event(), "deadline": clock() + minutes * 60.0,
-             "cap": to_micro(cap_usd), "spent": 0, "carried": 0, "held": 0,
+             "stop": stop or threading.Event(), "started": clock(), "deadline": clock() + minutes * 60.0,
+             "cap": to_micro(cap_usd), "spent": 0, "carried": 0, "input_columns": input_columns,
              "jobs": [], "companies": [], "persons": {}, "cache": {}, "people_index": {},
              "paused_until": {}, "blocked": {}, "skipped": set(), "parse_errors": [],
-             "batch_no": 0, "total_calls": 0, "cache_hits": 0, "cap_blocked": 0,
+             "batch_no": 0, "total_calls": 0, "cache_hits": 0,
              "file_lock": threading.Lock(), "files": {}, "line_no": {}}
     load_raw_cache(state)                              # rule 3 + 4: before the raw files of this run are opened
     for name in ("requests", "replies"):
@@ -1558,44 +1703,47 @@ def run_engine(rows, cap_usd, minutes, run_id, runs_dir=RUNS_DIR, transport_fn=N
         state["companies"].append(company)
         new_job(state, company, 1)
 
-    def stopping():
+    def stopping():                                    # the bell (--minutes) or SIGINT/SIGTERM: no new batch
         return state["stop"].is_set() or state["clock"]() >= state["deadline"]
 
+    def sync_ledger():
+        ledger_file.flush()
+        os.fsync(ledger_file.fileno())
+
     try:
-        while not stopping():                          # time bell / SIGINT / SIGTERM: no new batch
+        while not stopping():
             read_decisions(state)
             batch = build_batch(state)
             if not batch:
-                wait = next_wake(state)
-                if wait is None:
-                    break                              # nothing left that can run
-                state["sleep"](max(0.0, min(wait, CFG["decision_poll_s"], state["deadline"] - state["clock"]())))
+                if all(j["done"] for j in state["jobs"]):
+                    break                              # nothing left to do
+                state["sleep"](CFG["idle_poll_s"])     # open tasks wait on a retry, a break or a decision: look again
                 continue
             results = send_batch(state, batch)         # returns only when every call of the batch is final
             state["total_calls"] += len(batch)
             counts = {}
             for call, res in zip(batch, results):
                 process_result(state, call, res, counts)
-            ledger_file.flush()
-            state["held"] = 0
+            sync_ledger()
             write_outputs(state)                       # final files after every batch
             report_batch(state, counts, len(batch))
     finally:
         n_buyers, n_warm = write_outputs(state)        # ... and at the end
+        sync_ledger()
         open_jobs = [j for j in state["jobs"] if not j["done"]]
         reason = "signal" if state["stop"].is_set() else "time bell" if state["clock"]() >= state["deadline"] \
-            else "done" if not open_jobs else "nothing more can run (cap, pause or decision)"
+            else "done"
         summary = dict(status_of(state, {}, 0), end_reason=reason, companies=len(state["companies"]),
                        buyer_rows=n_buyers, warm_path_rows=n_warm, open_jobs=len(open_jobs),
-                       cap_blocked_checks=state["cap_blocked"])
+                       carried_holds=sum(1 for j in state["jobs"] if j["carry"]))
         write_json(os.path.join(run_dir, "summary.json"), summary)
         write_json(os.path.join(run_dir, "status.json"), summary)
         ledger_file.close()
         for f in state["files"].values():
             f.close()
-        state["out"]("END %s: %s, calls=%d, spent=$%.4f, buyer rows=%d, warm paths=%d, open jobs=%d"
-                     % (run_id, reason, state["total_calls"], usd(state["spent"]), n_buyers, n_warm,
-                        len(open_jobs)))
+        state["out"]("END %s: %s, calls=%d, spent=$%.4f, carried holds=$%.4f, buyer rows=%d, warm paths=%d, "
+                     "open jobs=%d" % (run_id, reason, state["total_calls"], usd(state["spent"]),
+                                       usd(state["carried"]), n_buyers, n_warm, len(open_jobs)))
     return state
 
 
@@ -1605,7 +1753,8 @@ def code_hash():
         return hashlib.sha256(a.read() + b.read()).hexdigest()
 
 
-def is_approved(approved_path=APPROVED_PATH):
+def is_approved(approved_path=None):
+    approved_path = approved_path or APPROVED_PATH
     if not os.path.isfile(approved_path):
         return False
     with open(approved_path, encoding="utf-8") as f:
@@ -1622,20 +1771,30 @@ def pid_alive(pid):
     return True
 
 
-def acquire_lock(run_id, lock_path=LOCK_PATH):
-    if os.path.isfile(lock_path):
+def acquire_lock(run_id, lock_path=None):
+    """Create engine.lock with O_CREAT|O_EXCL (two starts can't both win). A lock left by a dead pid is replaced."""
+    lock_path = lock_path or LOCK_PATH
+    for _ in range(2):
         try:
-            with open(lock_path, encoding="utf-8") as f:
-                holder = json.load(f)
-        except (ValueError, OSError):
-            holder = {}
-        if pid_alive(holder.get("pid")):
-            return False
-    write_json(lock_path, {"pid": os.getpid(), "run_id": run_id, "start_time": now_iso()})
-    return True
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                with open(lock_path, encoding="utf-8") as f:
+                    holder = json.load(f)
+            except (ValueError, OSError):
+                holder = {}
+            if pid_alive(holder.get("pid") if isinstance(holder, dict) else None):
+                return False
+            os.remove(lock_path)
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"pid": os.getpid(), "run_id": run_id, "start_time": now_iso()}, f)
+        return True
+    return False
 
 
-def release_lock(lock_path=LOCK_PATH):
+def release_lock(lock_path=None):
+    lock_path = lock_path or LOCK_PATH
     if os.path.isfile(lock_path):
         os.remove(lock_path)
 
@@ -1650,17 +1809,22 @@ def cmd_run(args):
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", run_id):
         print("REFUSED: --run-id may only hold letters, digits, '.', '_' and '-'.")
         return 2
-    if not acquire_lock(run_id):
-        print("REFUSED: engine.lock is held by a live process.")
-        return 2
     stop = threading.Event()
-    for sig in (signal.SIGINT, signal.SIGTERM):        # rule 13: finish the batch in flight, then exit
-        signal.signal(sig, lambda *_: stop.set())
+    # rule 13: the handlers are in place BEFORE the lock is taken; a signal only sets the flag
+    old = {sig: signal.signal(sig, lambda *_: stop.set()) for sig in (signal.SIGINT, signal.SIGTERM)}
+    locked = False
     try:
+        locked = acquire_lock(run_id)
+        if not locked:
+            print("REFUSED: engine.lock is held by a live process.")
+            return 2
         run_engine(rows, args.cap, args.minutes, run_id, stop=stop)
+        return 0
     finally:
-        release_lock()
-    return 0
+        if locked:
+            release_lock()
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
 
 
 def cmd_approve(args):

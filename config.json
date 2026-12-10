@@ -2,7 +2,7 @@
   "api_base": "https://api.monid.ai",
   "max_in_flight": 600,
 
-  "poll_interval_s": 5,
+  "poll_interval_s": 10,
   "stuck_retry_wait_s": 60,
   "stuck_max_retries": 2,
   "error_retry_wait_s": 60,
@@ -10,7 +10,8 @@
   "rate_limit_extra_s": 60,
   "rate_limit_default_s": 60,
   "rate_limit_decision_over_s": 300,
-  "decision_poll_s": 5,
+  "idle_poll_s": 5,
+  "rate_limit_output_statuses": ["rate_limited", "rate_limit", "ratelimited", "quota", "quota_exceeded", "too_many_requests", "throttled"],
   "final_statuses": ["COMPLETED", "FAILED", "BLOCKED", "STOPPED", "TIMED_OUT"],
 
   "tools": {
@@ -38,9 +39,9 @@
       {"id": "2a", "tool": "ob_people", "tier": 1},
       {"id": "2a", "tool": "ob_people", "tier": 2},
       {"id": "2a", "tool": "ob_people", "tier": 3},
-      {"id": "2b", "tool": "anyapi_leads", "tier": 1},
-      {"id": "2b", "tool": "anyapi_leads", "tier": 2},
-      {"id": "2b", "tool": "anyapi_leads", "tier": 3}
+      {"id": "2b", "tool": "anyapi_leads", "tier": 1, "fallback": true},
+      {"id": "2b", "tool": "anyapi_leads", "tier": 2, "fallback": true},
+      {"id": "2b", "tool": "anyapi_leads", "tier": 3, "fallback": true}
     ],
     "3": [
       {"id": "3n", "tool": "anyapi_profile"},
@@ -59,7 +60,8 @@
     ]
   },
 
-  "input_columns": ["Company name", "Domain", "Industry", "UK HQ city"],
+  "name_columns": ["Account", "Company name"],
+  "domain_column": "Domain",
 
   "name_match_drop_tokens": ["ltd", "limited", "plc", "llp", "group", "holdings", "uk", "the", "co", "company", "inc", "international", "services"],
   "name_match_jaccard": 0.5,
@@ -148,7 +150,8 @@
     "project_member": "{dm} worked on the project \"{title}\" with {person}",
     "award_co_recipient": "{dm} is named with {person} in the honor/award \"{title}\""
   },
-  "walker_name_keys": ["name", "fullName", "full_name", "givenTo", "givenBy", "author"],
+  "walker_person_keys": ["fullName", "full_name", "givenTo", "givenBy", "author", "inventor", "member"],
+  "walker_skip_key_regex": "company|organi[sz]ation|publisher|issuer|school|logo|associated|institution",
   "walker_name_pairs": [["firstName", "lastName"]],
   "walker_people_list_key_regex": "author|inventor|member|contributor|team|people|recipient|collaborator",
   "walker_headline_keys": ["headline", "givenToHeadline", "givenByHeadline", "occupation", "position", "subtitle"],
@@ -163,7 +166,7 @@
   "index_context_keys": ["headline", "givenToHeadline", "givenByHeadline", "title", "job_title", "description", "summary", "about"],
   "stopwords": ["the", "and", "of", "at", "for", "in", "a", "an", "to", "on", "with", "by", "ltd", "limited", "plc", "llp", "group", "holdings", "uk", "co", "company", "inc", "international", "services", "linkedin"],
 
-  "buyers_columns": ["run_id", "company_name", "domain", "industry", "uk_hq_city", "company_linkedin_url", "company_linkedin_source", "dm_rank", "tier", "tier_name", "title_family", "dm_full_name", "dm_first_name", "dm_last_name", "dm_title", "dm_linkedin_url", "dm_location", "dm_headline", "dm_summary", "dm_found_by", "profile_found_by", "warm_path_count", "notes"],
+  "buyers_columns": ["company_linkedin_url", "company_linkedin_source", "dm_rank", "tier", "tier_name", "title_family", "dm_full_name", "dm_first_name", "dm_last_name", "dm_title", "dm_linkedin_url", "dm_location", "dm_headline", "dm_summary", "dm_found_by", "profile_found_by", "warm_path_count", "notes"],
   "warm_columns": ["run_id", "company_name", "company_linkedin_url", "dm_rank", "dm_full_name", "dm_title", "dm_linkedin_url", "relationship_type", "relationship", "connection_full_name", "connection_headline", "connection_linkedin_url", "connection_linkedin_source", "item_section", "item_title", "item_date", "item_publisher_or_issuer", "item_description", "item_url", "item_extra", "evidence"],
   "ledger_columns": ["ts", "run_id", "batch", "task_id", "tool", "provider", "endpoint", "idempotency_key", "monid_run_id", "outcome", "hold_usd", "cost_usd", "cost_source", "spent_usd_after"]
 }
