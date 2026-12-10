@@ -1,0 +1,169 @@
+{
+  "api_base": "https://api.monid.ai",
+  "max_in_flight": 600,
+
+  "poll_interval_s": 5,
+  "stuck_retry_wait_s": 60,
+  "stuck_max_retries": 2,
+  "error_retry_wait_s": 60,
+  "error_max_retries": 1,
+  "rate_limit_extra_s": 60,
+  "rate_limit_default_s": 60,
+  "rate_limit_decision_over_s": 300,
+  "decision_poll_s": 5,
+  "final_statuses": ["COMPLETED", "FAILED", "BLOCKED", "STOPPED", "TIMED_OUT"],
+
+  "tools": {
+    "ob_resolve":      {"provider": "outbound.dev", "endpoint": "/companies/resolve", "hold": 0.0, "timeout_s": 30},
+    "ob_people":       {"provider": "outbound.dev", "endpoint": "/companies/people", "hold": 0.025, "timeout_s": 30},
+    "apify_full_co":   {"provider": "apify", "endpoint": "/harvestapi/linkedin-profile-search-by-name", "hold": 0.024, "timeout_s": 330},
+    "apify_full_name": {"provider": "apify", "endpoint": "/harvestapi/linkedin-profile-search-by-name", "hold": 0.04, "timeout_s": 330},
+    "apify_short":     {"provider": "apify", "endpoint": "/harvestapi/linkedin-profile-search-by-name", "hold": 0.024, "timeout_s": 330},
+    "litescrape":      {"provider": "litescrape", "endpoint": "/web/fetch", "hold": 0.00015, "timeout_s": 60},
+    "anyapi_leads":    {"provider": "anyapi", "endpoint": "/linkedin.search_leads", "hold": 0.06, "timeout_s": 120},
+    "anyapi_profile":  {"provider": "anyapi", "endpoint": "/linkedin.profile", "hold": 0.0015, "timeout_s": 60},
+    "mrscraper":       {"provider": "mrscraper", "endpoint": "/serp/google", "hold": 0.001, "timeout_s": 90},
+    "everyinfra":      {"provider": "everyinfra", "endpoint": "/linkedin/person_profile", "hold": 0.005, "timeout_s": 90},
+    "dataforseo":      {"provider": "dataforseo", "endpoint": "/onpage/content-parsing", "hold": 0.00015, "timeout_s": 60}
+  },
+
+  "batch_step_order": [4, 3, 2, 1],
+  "steps": {
+    "1": [
+      {"id": "1a", "tool": "ob_resolve"},
+      {"id": "1b", "tool": "ob_resolve"},
+      {"id": "1c", "tool": "mrscraper"}
+    ],
+    "2": [
+      {"id": "2a", "tool": "ob_people", "tier": 1},
+      {"id": "2a", "tool": "ob_people", "tier": 2},
+      {"id": "2a", "tool": "ob_people", "tier": 3},
+      {"id": "2b", "tool": "anyapi_leads", "tier": 1},
+      {"id": "2b", "tool": "anyapi_leads", "tier": 2},
+      {"id": "2b", "tool": "anyapi_leads", "tier": 3}
+    ],
+    "3": [
+      {"id": "3n", "tool": "anyapi_profile"},
+      {"id": "3a", "tool": "apify_full_co"},
+      {"id": "3b", "tool": "apify_full_name"},
+      {"id": "3c", "tool": "everyinfra"},
+      {"id": "3d", "tool": "anyapi_profile"}
+    ],
+    "4": [
+      {"id": "4a", "tool": "apify_short"},
+      {"id": "4b", "tool": "litescrape"},
+      {"id": "4c", "tool": "anyapi_leads"},
+      {"id": "4d", "tool": "mrscraper"},
+      {"id": "4e", "tool": "everyinfra"},
+      {"id": "4f", "tool": "dataforseo"}
+    ]
+  },
+
+  "input_columns": ["Company name", "Domain", "Industry", "UK HQ city"],
+
+  "name_match_drop_tokens": ["ltd", "limited", "plc", "llp", "group", "holdings", "uk", "the", "co", "company", "inc", "international", "services"],
+  "name_match_jaccard": 0.5,
+  "second_level_suffixes": ["co", "com", "org", "net", "gov", "ac", "ltd", "plc", "me", "sch", "nhs"],
+  "member_id_prefixes": ["ACw"],
+
+  "serp_region": "gb",
+  "serp_language": "en",
+  "company_serp_query": "{name} site:linkedin.com/company",
+  "company_link_regex": "linkedin\\.com/company/([^/?#]+)",
+
+  "max_dms": 3,
+  "people_limit": 25,
+  "people_keywords": {
+    "1": ["privacy", "data protection", "dpo", "data protection officer"],
+    "2": ["privacy engineering", "grc", "governance risk", "risk and compliance", "ciso", "chief information security", "information security", "cyber security", "it director", "chief information officer", "cio", "cto", "chief technology officer"],
+    "3": ["head of digital", "digital director", "marketing operations", "martech", "marketing technology", "ecommerce", "e-commerce", "ai governance", "responsible ai", "chief data officer", "general counsel", "chief legal officer", "head of legal"]
+  },
+  "people_levels": {
+    "2": ["cxo", "vp", "director", "manager", "owner", "partner"],
+    "3": ["cxo", "vp", "director", "manager", "owner", "partner"]
+  },
+  "leads_max_cost_usd": 0.06,
+  "leads_queries": {
+    "1": "privacy OR \"data protection\" OR DPO",
+    "2": "CISO OR \"information security\" OR GRC OR \"IT director\" OR CIO OR CTO",
+    "3": "\"head of digital\" OR \"marketing operations\" OR martech OR ecommerce OR \"AI governance\" OR \"chief data officer\" OR \"general counsel\""
+  },
+
+  "tier_names": {"1": "Primary", "2": "Technical", "3": "Department-specific"},
+  "junior_regex": "\\b(intern|graduate|apprentice|trainee|assistant|analyst|coordinator|administrator|specialist|associate|executive assistant)\\b",
+  "junior_exempt_family": "Data Protection Officer",
+  "title_families": [
+    {"tier": 1, "name": "Head of Privacy", "all": ["privacy", "\\b(head|director|vp|vice president|chief|lead|global|group)\\b"], "none": ["engineer"]},
+    {"tier": 1, "name": "Data Protection Officer", "all": ["data protection officer|\\bdpo\\b"], "none": []},
+    {"tier": 1, "name": "Privacy Counsel", "all": ["privacy", "\\b(counsel|lawyer|solicitor|legal|attorney)\\b"], "none": []},
+    {"tier": 1, "name": "Director of Data Protection", "all": ["data protection", "\\b(head|director|lead|manager|chief|vp)\\b"], "none": []},
+    {"tier": 2, "name": "Privacy Engineering Lead", "all": ["privacy", "engineer"], "none": []},
+    {"tier": 2, "name": "Head of GRC", "all": ["\\bgrc\\b|governance,? risk|risk (and|&) compliance", "\\b(head|director|lead|chief|vp|manager)\\b"], "none": []},
+    {"tier": 2, "name": "CISO", "all": ["\\bciso\\b|chief information security|chief security officer|(head|director|vp) of (information |cyber ?)?security|(information|cyber) security (director|lead|head)"], "none": []},
+    {"tier": 2, "name": "IT Director", "all": ["\\bit director\\b|director of (it|information technology|technology)\\b|head of (it|information technology)\\b|\\bcio\\b|chief information officer|\\bcto\\b|chief technology officer"], "none": []},
+    {"tier": 3, "name": "Head of Digital", "all": ["head of digital|digital director|director of digital|chief digital|\\bcdio\\b|vp,? digital"], "none": []},
+    {"tier": 3, "name": "Marketing Operations Director / Manager", "all": ["marketing operations|marketing ops"], "none": []},
+    {"tier": 3, "name": "MarTech Lead", "all": ["martech|marketing technology"], "none": []},
+    {"tier": 3, "name": "Ecommerce Director", "all": ["e-?commerce", "\\b(head|director|chief|vp|lead)\\b"], "none": []},
+    {"tier": 3, "name": "Head of AI Governance", "all": ["ai governance|responsible ai|ai ethics|ai risk"], "none": []},
+    {"tier": 3, "name": "Chief Data Officer", "all": ["chief data officer|\\bcdo\\b|chief data"], "none": []},
+    {"tier": 3, "name": "General Counsel", "all": ["general counsel|chief legal officer|\\bclo\\b|head of legal|legal director|director of legal"], "none": []}
+  ],
+  "seniority_regexes": [
+    "\\b(chief|cxo|ciso|cio|cto|cdo|clo|cdio)\\b",
+    "\\b(vp|svp|evp|vice president)\\b",
+    "\\b(head|director)\\b",
+    "\\b(lead|principal)\\b",
+    "\\b(manager|officer|counsel)\\b"
+  ],
+  "seniority_else": 5,
+
+  "profile_full_max_items_company": 3,
+  "profile_full_max_items_name": 5,
+  "profile_short_max_items": 3,
+  "anyapi_profile_max_cost_usd": 0.0015,
+  "litescrape_timeout_param": 50,
+  "ddg_search_url": "https://html.duckduckgo.com/html/?q=",
+  "bing_search_url": "https://www.bing.com/search?q=",
+  "person_search_query": "\"{name}\" {ctx} site:linkedin.com/in",
+  "ctx_headline_regex": "(?:\\bat\\b|@)\\s*([^|,;()\\u00b7\\u2022\\u2013\\u2014]+)",
+  "nearby_chars": 200,
+  "index_context_chars": 200,
+
+  "warm_sections": {
+    "givenRecommendations": "recommendation_given",
+    "receivedRecommendations": "recommendation_received",
+    "recommendations": "recommendation_received",
+    "publications": "publication_coauthor",
+    "patents": "patent_coinventor",
+    "projects": "project_member",
+    "honorsAndAwards": "award_co_recipient",
+    "honors": "award_co_recipient"
+  },
+  "relationship_sentences": {
+    "recommendation_given": "{dm} wrote a recommendation for {person}",
+    "recommendation_received": "{person} wrote a recommendation for {dm}",
+    "publication_coauthor": "{dm} co-authored the publication \"{title}\" with {person}",
+    "patent_coinventor": "{dm} is a co-inventor of the patent \"{title}\" with {person}",
+    "project_member": "{dm} worked on the project \"{title}\" with {person}",
+    "award_co_recipient": "{dm} is named with {person} in the honor/award \"{title}\""
+  },
+  "walker_name_keys": ["name", "fullName", "full_name", "givenTo", "givenBy", "author"],
+  "walker_name_pairs": [["firstName", "lastName"]],
+  "walker_people_list_key_regex": "author|inventor|member|contributor|team|people|recipient|collaborator",
+  "walker_headline_keys": ["headline", "givenToHeadline", "givenByHeadline", "occupation", "position", "subtitle"],
+  "item_title_keys": ["title", "name"],
+  "item_date_key_regex": "[dD]ate|At$|At[A-Z]|[iI]ssued|[pP]ublished",
+  "item_publisher_key_regex": "publisher|issuer|issuedBy|publishedBy|publishedIn",
+  "item_description_keys": ["description", "summary", "text"],
+  "item_url_keys": ["url", "link"],
+
+  "index_name_keys": ["name", "fullName", "full_name", "givenTo", "givenBy", "title"],
+  "index_name_pairs": [["firstName", "lastName"], ["first_name", "last_name"]],
+  "index_context_keys": ["headline", "givenToHeadline", "givenByHeadline", "title", "job_title", "description", "summary", "about"],
+  "stopwords": ["the", "and", "of", "at", "for", "in", "a", "an", "to", "on", "with", "by", "ltd", "limited", "plc", "llp", "group", "holdings", "uk", "co", "company", "inc", "international", "services", "linkedin"],
+
+  "buyers_columns": ["run_id", "company_name", "domain", "industry", "uk_hq_city", "company_linkedin_url", "company_linkedin_source", "dm_rank", "tier", "tier_name", "title_family", "dm_full_name", "dm_first_name", "dm_last_name", "dm_title", "dm_linkedin_url", "dm_location", "dm_headline", "dm_summary", "dm_found_by", "profile_found_by", "warm_path_count", "notes"],
+  "warm_columns": ["run_id", "company_name", "company_linkedin_url", "dm_rank", "dm_full_name", "dm_title", "dm_linkedin_url", "relationship_type", "relationship", "connection_full_name", "connection_headline", "connection_linkedin_url", "connection_linkedin_source", "item_section", "item_title", "item_date", "item_publisher_or_issuer", "item_description", "item_url", "item_extra", "evidence"],
+  "ledger_columns": ["ts", "run_id", "batch", "task_id", "tool", "provider", "endpoint", "idempotency_key", "monid_run_id", "outcome", "hold_usd", "cost_usd", "cost_source", "spent_usd_after"]
+}

@@ -1,0 +1,21 @@
+# Buyer decision-maker engine
+
+`SPEC.md` is the source of truth. If `engine.py` and the spec disagree, the code is wrong.
+
+## Rules for agents
+
+- Do not edit `engine.py`, `config.json` or `APPROVED`, and do not run `python3 engine.py approve`,
+  unless the user has explicitly approved it in chat. Only a person approves the code.
+- Never stop the engine while calls are in flight (no `kill -9`, no closing its shell). To stop it,
+  send SIGINT or SIGTERM once: it finishes the batch in flight, writes the files, releases
+  `engine.lock` and exits.
+- While `engine.lock` exists, a PreToolUse hook denies edits to those three files.
+- Raw files in `runs/<run_id>/` (`requests.jsonl`, `replies.jsonl`, `ledger.csv`) are append-only.
+  Never rewrite or delete them.
+
+## Commands
+
+- Tests (offline, no network): `python3 -m unittest tests/test_engine.py -v`
+- Run: `python3 engine.py run --input input/buyers.csv --cap 30 --minutes 60 [--limit N] [--run-id X]`
+- A paused tool is resumed or skipped by writing `{"action": "resume"}` or `{"action": "skip"}` to
+  `runs/<run_id>/decisions/<provider>__<endpoint-slug>.json` (wallet: `decisions/wallet.json`).
