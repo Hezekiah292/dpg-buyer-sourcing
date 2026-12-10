@@ -1,0 +1,367 @@
+# Buyer decision-maker engine: spec
+
+This file is the source of truth for `engine.py`. If the code and this file
+disagree, the code is wrong.
+
+## Goal
+
+Input: a CSV/TSV of ~250 UK companies, columns exactly
+`Company name`, `Domain`, `Industry`, `UK HQ city`.
+
+Output (two files per run):
+1. `buyers_final.csv`: up to 3 decision makers per company, ranked top-down
+   by tier then by title order (below), with every detail we hold.
+2. `warm_paths.csv`: every person linked to each decision maker through their
+   LinkedIn recommendations (given and received), publications (co-authors),
+   patents (co-inventors), projects (team members) and honors & awards (other
+   people named), with the exact, full context of the link and that person's
+   LinkedIn URL where we can find it.
+
+All calls go through Monid: `POST https://api.monid.ai/v1/run` and, for async
+runs, `GET https://api.monid.ai/v1/runs/{runId}`. If env `MONID_API_KEY` is set,
+send `Authorization: Bearer <key>`; otherwise send no auth header (a proxy
+injects it). Use only the Python standard library (urllib, threading,
+concurrent.futures, json, csv, hashlib, re, ssl). Python 3.11+.
+
+## Decision-maker titles (ranking order, top first)
+
+Tier 1, Primary: Head of Privacy; Data Protection Officer (DPO); Privacy Counsel;
+Director of Data Protection.
+
+Tier 2, Technical: Privacy Engineering Lead; Head of GRC; CISO; IT Director.
+
+Tier 3, Department-specific: Head of Digital; Marketing Operations
+Director/Manager; MarTech Lead; Ecommerce Director; Head of AI Governance;
+Chief Data Officer (CDO); General Counsel.
+
+Ranking: a candidate's rank key is `(tier, family_index, seniority_index)`. Fill
+the 3 slots top-down: all tier-1 matches first (in family order), then tier 2,
+then tier 3. Never pick a candidate whose title matches no family. Seniority
+index: chief/cxo=0, vp/svp/evp=1, head/director=2, lead/principal=3,
+manager/officer/counsel=4, else 5. Ties keep the order the provider returned.
+
+Title families (case-insensitive regex on the current job title; first family
+that matches wins; a title is rejected if it matches the JUNIOR regex
+`\b(intern|graduate|apprentice|trainee|assistant|analyst|coordinator|administrator|specialist|associate|executive assistant)\b`
+unless it also matches the DPO family):
+
+| tier | family | regex |
+|---|---|---|
+| 1 | Head of Privacy | `privacy` AND `\b(head|director|vp|vice president|chief|lead|global|group)\b` AND NOT `engineer` |
+| 1 | Data Protection Officer | `data protection officer|\bdpo\b` |
+| 1 | Privacy Counsel | `privacy` AND `\b(counsel|lawyer|solicitor|legal|attorney)\b` |
+| 1 | Director of Data Protection | `data protection` AND `\b(head|director|lead|manager|chief|vp)\b` |
+| 2 | Privacy Engineering Lead | `privacy` AND `engineer` |
+| 2 | Head of GRC | `\bgrc\b|governance,? risk|risk (and|&) compliance` AND `\b(head|director|lead|chief|vp|manager)\b` |
+| 2 | CISO | `\bciso\b|chief information security|chief security officer|(head|director|vp) of (information |cyber ?)?security|(information|cyber) security (director|lead|head)` |
+| 2 | IT Director | `\bit director\b|director of (it|information technology|technology)\b|head of (it|information technology)\b|\bcio\b|chief information officer|\bcto\b|chief technology officer` |
+| 3 | Head of Digital | `head of digital|digital director|director of digital|chief digital|\bcdio\b|vp,? digital` |
+| 3 | Marketing Operations Director / Manager | `marketing operations|marketing ops` |
+| 3 | MarTech Lead | `martech|marketing technology` |
+| 3 | Ecommerce Director | `e-?commerce` AND `\b(head|director|chief|vp|lead)\b` |
+| 3 | Head of AI Governance | `ai governance|responsible ai|ai ethics|ai risk` |
+| 3 | Chief Data Officer | `chief data officer|\bcdo\b|chief data` |
+| 3 | General Counsel | `general counsel|chief legal officer|\bclo\b|head of legal|legal director|director of legal` |
+
+## The four steps (per item, each step independent)
+
+Every company and every decision maker is an item with its own state. An item
+moves to its next step as soon as its own reply is processed. No item ever
+waits on another item. No step ever waits on another step except for its own
+item's previous output. If an output already exists (from the item's earlier
+reply or from the raw cache, below), the step uses it without a call.
+
+Each step has a chain of tools. The engine tries the first. It moves to the next
+tool only when the current tool cannot give the exact output (see Errors).
+
+### Step 1: company → company LinkedIn URL
+
+1a. `outbound.dev` `/companies/resolve` (free)
+    input: `{"body": {"domain": "<Domain>"}}`
+    accept if `output.status == "found"` and `name_match(output.company.name, Company name)`.
+    company LinkedIn = `output.company.linkedinUrl` (normalize, below).
+1b. `outbound.dev` `/companies/resolve`
+    input: `{"body": {"name": "<Company name>"}}`
+    accept if found and (`same_domain(output.company.domain, Domain)` or name_match).
+1c. `mrscraper` `/serp/google` ($0.001)
+    input: `{"body": {"query": "<Company name> site:linkedin.com/company", "region": "gb", "language": "en"}}`
+    take the first `output.organic[]` whose `link` matches
+    `linkedin\.com/company/([^/?#]+)` and whose `title` name_matches. URL becomes
+    `https://www.linkedin.com/company/<slug>`.
+If all fail: step 1 = failed. The company still goes to step 2 using its domain.
+
+`name_match(a, b)`: lowercase; replace `&` with `and`; strip punctuation; drop
+the tokens {ltd, limited, plc, llp, group, holdings, uk, the, co, company, inc,
+international, services}. True if either normalized string contains the other,
+or token Jaccard >= 0.5.
+`same_domain`: compare registrable domains after stripping scheme, `www.` and path.
+
+### Step 2: company → decision makers (top 3)
+
+Tiers are searched in order, one call per tier, until 3 family-matched
+candidates are held or all 3 tiers are done. The candidate pool accumulates
+across tiers (dedupe by normalized LinkedIn URL, else by lowercase full name).
+After each tier reply, re-rank the pool. If >= 3 candidates exist with tier <= the
+tier just searched, stop: the remaining tiers can't outrank them.
+
+2a. `outbound.dev` `/companies/people` ($0.001 per person returned)
+    input: `{"body": {"company": <C>, "filters": {"keywords": <KW[tier]>, "job_title_levels": <LV[tier]>}, "limit": 25}}`
+    where `<C>` = `{"linkedinUrl": "<step1 url>"}` if step 1 succeeded, else
+    `{"domain": "<Domain>", "name": "<Company name>"}`.
+    Omit `job_title_levels` for tier 1.
+    `KW[1]` = ["privacy","data protection","dpo","data protection officer"]
+    `KW[2]` = ["privacy engineering","grc","governance risk","risk and compliance","ciso","chief information security","information security","cyber security","it director","chief information officer","cio","cto","chief technology officer"]
+    `KW[3]` = ["head of digital","digital director","marketing operations","martech","marketing technology","ecommerce","e-commerce","ai governance","responsible ai","chief data officer","general counsel","chief legal officer","head of legal"]
+    `LV[2]` = `LV[3]` = ["cxo","vp","director","manager","owner","partner"]
+    Read `output.data[]`: `full_name, first_name, last_name, job_title,
+    linkedin_url, location_name, summary, job_company_name,
+    job_company_linkedin_url, job_title_levels`. If step 1 failed and
+    `output.company.linkedinUrl` exists and its `output.company.name`
+    name_matches, store it as the company LinkedIn (source "outbound_people").
+    If `output.status != "found"` or the reply errors, tier result = empty and
+    the fallback below applies.
+2b. Fallback, only for a company where 2a gave zero family-matched candidates
+    after all 3 tiers (or 2a errored for every tier): `anyapi`
+    `/linkedin.search_leads` ($0.06), one call per tier, same stop rule:
+    input: `{"body": {"query": <Q[tier]>, "currentCompanies": ["<Company name with commas removed>"], "max_cost_usd": 0.06}}`
+    `Q[1]` = `privacy OR "data protection" OR DPO`
+    `Q[2]` = `CISO OR "information security" OR GRC OR "IT director" OR CIO OR CTO`
+    `Q[3]` = `"head of digital" OR "marketing operations" OR martech OR ecommerce OR "AI governance" OR "chief data officer" OR "general counsel"`
+    Read `output.data.items[]`: `firstName, lastName, currentPositions[0].title,
+    url, location, about`.
+
+The top 3 ranked candidates become decision makers (DMs). Each DM is a new item
+that starts step 3 right away.
+
+### Step 3: DM → full LinkedIn profile sections
+
+The DM's first name, last name and company LinkedIn URL come from step 2. If a
+DM has no first/last name, split `full_name` on the first space. (anyapi
+`/linkedin.profile` is used only when step 2 gave no usable name, and then only
+for `firstName`/`lastName`; no warm-path names are taken from it at this point.)
+
+3a. `apify` `/harvestapi/linkedin-profile-search-by-name` ($0.008 per result, ASYNC)
+    input: `{"body": {"profileScraperMode": "Full", "firstName": F, "lastName": L, "currentCompanies": ["<company linkedin https URL>"], "strictSearch": true, "maxItems": 3}}`
+    Skip 3a if no company LinkedIn URL.
+3b. Same without `currentCompanies`, `"maxItems": 5`.
+    In 3a/3b, the DM's LinkedIn URL decides which result is them:
+    `slug(result.linkedinUrl) == slug(dm.linkedin_url)` or
+    `result.publicIdentifier == slug(dm.linkedin_url)`. If the DM URL is a
+    member-id URL (slug starts with `ACw`) and exactly one result has matching
+    first+last name (case-insensitive), accept it. No match means try the next tool.
+3c. `everyinfra` `/linkedin/person_profile` (hold $0.005)
+    input: `{"body": {"username": "<dm linkedin url>", "full_profile": true}}`
+    accept if a reply has a non-empty profile.
+3d. `anyapi` `/linkedin.profile` ($0.0015 hold)
+    input: `{"body": {"url": "<dm linkedin url>", "max_cost_usd": 0.0015}}`
+    profile = `output.data`.
+
+Warm-path extraction from the accepted profile (any of these keys, whichever
+the tool returns): `givenRecommendations`, `receivedRecommendations`,
+`recommendations`, `publications`, `patents`, `projects`, `honorsAndAwards`,
+`honors`.
+
+- `givenRecommendations[]`: person = `givenTo`, link = `givenToLink`, headline
+  = `givenToHeadline`, date = `givenAt`, context = `description` (full text).
+  relationship_type `recommendation_given`, sentence "<DM> wrote a
+  recommendation for <person>".
+- `receivedRecommendations[]`: the same with `givenBy` / `givenByLink` /
+  `givenByHeadline` (or whatever person/link keys the generic walker finds).
+  relationship_type `recommendation_received`.
+- publications → `publication_coauthor`, patents → `patent_coinventor`,
+  projects → `project_member`, honors → `award_co_recipient`.
+  Use the generic walker on each item.
+  Item context: title/name, date (any key whose name contains `date`, `At`,
+  `issued`, `published`), publisher/issuer, description, url, plus the whole
+  item as compact JSON in `item_extra`.
+
+Generic walker: recurse through the item. A dict is a person if it has a name
+key (`name`, `fullName`, `full_name`, `givenTo`, `givenBy`, `author`,
+`firstName`+`lastName`). Its link is any string value in that dict containing
+`linkedin.com/in/`. Also, list-of-strings values under keys matching
+`author|inventor|member|contributor|team|people|recipient|collaborator` are
+people with no link. Never emit the DM themselves (same slug, or same
+normalized full name). Dedupe per (DM, relationship_type, person, item_title).
+
+### Step 4: resolve LinkedIn URLs for warm-path people without one
+
+4-raw (always first, free). Look the person up in the raw-reply index (below).
+If exactly one LinkedIn `/in/` URL is indexed for their normalized full name,
+use it (source `raw_reply`). If more than one, prefer the one whose indexed
+context shares a token with the person's headline or item context; otherwise
+the person is still unresolved.
+
+Then the paid chain, in this order, stopping at the first confident match. "Ctx"
+= company/organization words from the person's headline, or else the DM's
+company name. Confident = the result's name equals the person's name
+(normalized) AND (only one such result OR the result's headline/text shares a
+non-stopword token with Ctx).
+
+4a. `apify` `/harvestapi/linkedin-profile-search-by-name`
+    `{"body": {"profileScraperMode": "Short", "firstName": F, "lastName": L, "strictSearch": true, "maxItems": 3}}`
+4b. `litescrape` `/web/fetch` ($0.00015)
+    `{"body": {"url": "https://html.duckduckgo.com/html/?q=<urlencoded: \"<Full Name>\" <Ctx> site:linkedin.com/in>"}, "queryParams": {"timeout": 50}}`
+    Parse every `linkedin.com/in/<slug>` URL in the returned content; the link
+    text or nearby text must contain the full name.
+4c. `anyapi` `/linkedin.search_leads` ($0.06)
+    `{"body": {"query": "<Full Name>", "firstNames": [F], "lastNames": [L], "max_cost_usd": 0.06}}`
+4d. `mrscraper` `/serp/google` ($0.001)
+    `{"body": {"query": "\"<Full Name>\" <Ctx> site:linkedin.com/in", "region": "gb", "language": "en"}}`
+    `output.organic[]`: `link`, `title` (title starts with the name).
+4e. `everyinfra` `/linkedin/person_profile` (hold $0.005)
+    `{"body": {"username": "<first>-<last> lowercase, non-letters removed>"}}`
+    Accept only if the returned name matches and Ctx overlaps.
+4f. `dataforseo` `/onpage/content-parsing` ($0.00015)
+    `{"body": {"url": "https://www.bing.com/search?q=<urlencoded: \"<Full Name>\" <Ctx> site:linkedin.com/in>", "markdown_view": true}}`
+    Parse `linkedin.com/in/` URLs with the name nearby.
+If all fail: the person stays in warm_paths.csv with an empty URL and
+`connection_linkedin_source = "unresolved"`.
+
+LinkedIn URL normalization: lowercase host, `https://www.linkedin.com/in/<slug>`
+(or `/company/<slug>`), strip query, fragment and trailing slash, accept
+`uk.linkedin.com` etc. and bare `linkedin.com/in/x`. `slug()` returns the
+last path segment, URL-decoded and lowercased (keep member-id slugs as they are).
+
+## Call engine rules (strict)
+
+1. **Batches of at most 600 calls**, all endpoints combined. A batch is built
+   from every ready task across all steps, in step order (4, 3, 2, 1, so work in
+   flight finishes first), capped at 600. The batch is sent at once (a thread per
+   call). The engine waits until EVERY call in the batch has a final reply or has
+   timed out, then builds the next batch. Polls of async runs
+   (`GET /v1/runs/{id}`) happen inside the same call's thread, so at most 600
+   HTTP connections are open at once. Polls are not new calls and cost nothing.
+2. **Raw replies are never dropped.** Before sending, append the request line to
+   `runs/<run_id>/requests.jsonl`. When a reply (or timeout, or error) arrives,
+   append it to `runs/<run_id>/replies.jsonl`, then flush and fsync, BEFORE any
+   parsing. Each line holds: ts, run_id, task_id, item_id, step, tool, provider,
+   endpoint, idempotency_key, request input, http_status, Retry-After header,
+   monid runId, final response JSON (or raw text), outcome. Raw files are only
+   appended, never rewritten or deleted.
+3. **Raw cache (no waiting when output exists).** On start, read every
+   `runs/*/replies.jsonl`. Index each successful reply (outcome `ok`) by
+   `request_key = sha256(provider + endpoint + canonical JSON of input)`. A task
+   whose request_key is in the cache uses the cached reply: no call, cost 0, and
+   it doesn't count toward the 600.
+4. **Raw-reply people index** (for step 4-raw): walk every reply JSON (cache and
+   new). For every dict holding a string with `linkedin.com/in/`, index
+   normalized-name → URL for each name-ish value in the same dict (`name`,
+   `fullName`, `full_name`, `givenTo`, `givenBy`, `title` of a SERP result,
+   `firstName`+`lastName`, `first_name`+`last_name`), storing a short context
+   string (headline/title/description, first 200 chars).
+5. **Spend cap** (`--cap`, dollars). Each tool has a hold (worst-case cost per
+   call, in config). A call goes into a batch only if
+   `spent + held_in_batch + hold <= cap`. Every run request sends
+   `"maxCost": hold`. After a reply, actual cost = `billing.reportedCost` (value
+   converted from unit MICRO_DOLLAR / CENT / DOLLAR), else `cost.value`, else
+   the hold (conservative). Ledger line per call to `runs/<run_id>/ledger.csv`.
+   The Monid wallet is never read.
+6. **Time bell** (`--minutes`). After the deadline no new batch starts. A batch in
+   flight always finishes (the engine never abandons calls in flight). Then the
+   final files are written. Final files are also rewritten after every batch,
+   so a file is always there.
+7. **Stuck calls.** Each tool has an expected reply time (timeout, in config).
+   If a call has no final reply by then, it's marked `stuck` and retried 60 s
+   later. If the POST returned a Monid runId, the retry only polls that runId;
+   otherwise it re-POSTs with the SAME `idempotency-key`, so Monid returns the
+   same run and charges nothing twice. After 2 stuck retries the tool counts as
+   failed for that task, and the task moves to the next tool.
+8. **Rate limits.** A 429 from Monid (`Retry-After` header) or from the provider
+   (`providerResponse.httpStatus == 429`, `output.retryAfterSeconds`, or the
+   error body) pauses that tool (provider+endpoint) for `retry_after + 60` s;
+   with no number given, 60 + 60 s. The task stays on that tool and runs after
+   the break. If `retry_after > 300` s: the tool is paused until a decision,
+   `runs/<run_id>/needs_decision.json` is written (tool, retry_after, time,
+   queued task count), and a line is printed to stdout starting
+   `NEEDS_DECISION`. Meanwhile, tasks whose step has a next tool switch to it.
+   The engine keeps running. The decision is read from
+   `runs/<run_id>/decisions/<provider>__<endpoint-slug>.json`, with
+   `{"action": "resume"}` or `{"action": "skip"}` (skip = treat the tool as failed
+   for this run).
+9. **Other errors.**
+   - 402 or `WALLET_INSUFFICIENT_FUNDS`: pause ALL new calls, write
+     needs_decision (tool `wallet`), keep finishing the batch in flight.
+     `{"action":"resume"}` in `decisions/wallet.json` resumes.
+   - 400 (incl. `MAX_COST_EXCEEDED`), 404, 410, 422, `status == BLOCKED`, or a
+     provider 4xx other than 429: the tool can't give this output, so move to the
+     next tool.
+   - 5xx, `FAILED`, `TIMED_OUT`/408, network error: retry the same tool once after
+     60 s with a NEW idempotency key, then move to the next tool.
+   - A chain that runs out of tools ends that step as `failed` for that item. The
+     item still goes on where it can (step 1 fail leads to step 2 by domain;
+     step 3 fail leads to the DM row with no warm paths).
+10. **Async runs.** A 202 reply holds `runId`. Poll `GET /v1/runs/{runId}` every
+    5 s until status is in {COMPLETED, FAILED, BLOCKED, STOPPED, TIMED_OUT} or
+    the tool timeout ends. A 429 on a poll means wait `Retry-After` and keep
+    polling (no new charge).
+11. **Idempotency.** Every POST sends header
+    `idempotency-key: <run_id>:<task_id>:<attempt>` and `"tag": "<run_id>"` in
+    the body. `attempt` changes only on the "new key" retries in rule 9.
+12. **Code lock.** `engine.py run` refuses to start unless
+    `sha256(engine.py bytes + config.json bytes)` equals the hash in `APPROVED`.
+    `engine.py approve` writes that hash. Only a person approves: agents run
+    `approve` only after the user approves in chat. While running, the engine
+    holds `engine.lock` (pid, run_id, start time). It refuses to start if a live
+    pid holds the lock, and removes the lock on exit. A PreToolUse hook in
+    `.claude/settings.json` denies Edit/Write to `engine.py`, `config.json`,
+    `APPROVED` while `engine.lock` exists.
+13. **Never stop mid-flight.** SIGINT/SIGTERM set a flag: no new batch, finish
+    the batch in flight, write the files, release the lock, exit.
+14. **Progress.** After each batch, print one line: batch n, calls, ok/failed/
+    stuck/rate-limited, spent $, held $, time left, items per step state.
+    Also write `runs/<run_id>/status.json`.
+
+## Files
+
+```
+engine.py            the engine (single file, stdlib only)
+config.json          prices/holds, timeouts, chains, max_in_flight=600
+APPROVED             sha256 approved by the user
+input/buyers.csv     the buyer list (not committed)
+runs/<run_id>/       requests.jsonl, replies.jsonl, ledger.csv, status.json,
+                     needs_decision.json, decisions/, buyers_final.csv,
+                     warm_paths.csv, summary.json
+tests/test_engine.py offline tests (no network): fake transport + synthetic fixtures
+```
+
+CLI:
+- `python3 engine.py run --input input/buyers.csv --cap 30 --minutes 60 [--limit N] [--run-id X]`
+- `python3 engine.py approve`
+- `python3 -m unittest tests/test_engine.py`
+
+## Output columns
+
+`buyers_final.csv`: run_id, company_name, domain, industry, uk_hq_city,
+company_linkedin_url, company_linkedin_source, dm_rank (1-3), tier,
+tier_name, title_family, dm_full_name, dm_first_name, dm_last_name, dm_title,
+dm_linkedin_url, dm_location, dm_headline, dm_summary, dm_found_by,
+profile_found_by, warm_path_count, notes. A company with no DM found still
+gets one row with blank DM fields and a note saying why.
+
+`warm_paths.csv`: run_id, company_name, company_linkedin_url, dm_rank,
+dm_full_name, dm_title, dm_linkedin_url, relationship_type, relationship,
+(plain sentence), connection_full_name, connection_headline,
+connection_linkedin_url, connection_linkedin_source (profile_link | raw_reply |
+apify | litescrape | anyapi | mrscraper | everyinfra | dataforseo | unresolved),
+item_section, item_title, item_date, item_publisher_or_issuer,
+item_description (full, untruncated), item_url, item_extra (compact JSON),
+evidence (replies.jsonl line ref of the reply it came from).
+
+## Prices and holds (config.json; receipts in replies override)
+
+| tool | provider endpoint | price | hold per call |
+|---|---|---|---|
+| ob_resolve | outbound.dev /companies/resolve | $0 | 0.0 |
+| ob_people | outbound.dev /companies/people | $0.001/person, limit 25 | 0.025 |
+| apify_full_co | apify harvestapi search-by-name Full, maxItems 3 | $0.008/result | 0.024 |
+| apify_full_name | same, maxItems 5 | $0.008/result | 0.04 |
+| apify_short | same Short, maxItems 3 | $0.008/result | 0.024 |
+| litescrape | litescrape /web/fetch | $0.00015 | 0.00015 |
+| anyapi_leads | anyapi /linkedin.search_leads | $0.06 (user listed $0.05998) | 0.06 |
+| anyapi_profile | anyapi /linkedin.profile | $0.0013-0.0015 | 0.0015 |
+| mrscraper | mrscraper /serp/google | $0.001 | 0.001 |
+| everyinfra | everyinfra /linkedin/person_profile | $0.000778 (full_profile differs) | 0.005 |
+| dataforseo | dataforseo /onpage/content-parsing | $0.00015 | 0.00015 |
+
+Timeouts (expected reply time, s): ob_* 30, mrscraper 90, litescrape 60,
+dataforseo 60, anyapi_leads 120, anyapi_profile 60, everyinfra 90, apify_* 330.
