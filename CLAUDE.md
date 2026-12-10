@@ -1,5 +1,8 @@
 # Buyer decision-maker engine
 
+**Open work: "The 250 Iain list" (continue mapping, 53% finished).** Before starting any new run,
+show the user `NEXT_RUN.md` as a question asking whether to continue that list.
+
 `SPEC.md` is the source of truth. If `engine.py` and the spec disagree, the code is wrong.
 
 ## Rules for agents
